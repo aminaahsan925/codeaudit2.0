@@ -8,6 +8,37 @@ Signed-in callers are keyed by user id (`user:<id>`), so people sharing a
 network each get their own limit; only true guests fall back to the
 client IP (`ip:<address>`).
 
+Guest client IP behind proxies: uvicorn runs without `--proxy-headers`, so
+`request.client.host` is always the raw TCP peer (the nearest proxy). The
+real client IP is read here from `X-Forwarded-For`. Every proxy appends the
+address it received the connection from, so only the rightmost entries are
+trustworthy; anything to the left of them was sent by the client and can be
+spoofed. With `settings.trusted_proxy_hops = N` we take the entry N
+positions from the right (N=1: the last entry). With N=0, or a header with
+fewer than N entries, or an entry that is not an IP address, we fall back to
+the raw peer.
+
+Recommended for the deployed path (browser -> Vercel rewrite -> Azure
+Container Apps ingress -> uvicorn): TRUSTED_PROXY_HOPS=2. Vercel overwrites
+`X-Forwarded-For` with the client IP it sees (dropping whatever the browser
+sent) and forwards it on the rewrite; the Azure ingress (Envoy) then appends
+its peer, which is Vercel's egress IP. uvicorn therefore sees
+`<client>, <vercel egress>`: hops=1 would key every guest by a shared Vercel
+IP, hops=2 picks the real client. Caveat: hops=2 assumes all traffic comes
+through Vercel. A caller hitting the Azure ingress directly controls the
+second-from-right entry, so restrict ingress to Vercel or use hops=1 when
+the API is called directly.
+
+Demo users: every demo sign-in creates a fresh user, so a user key alone
+would reset whenever the caller signs in again. Audits by a demo user are
+therefore also counted against the client IP key (`ip:<address>`, the same
+key guests use), and demo sign-in itself is limited per client IP
+(`demo:ip:<address>`, `settings.demo_login_rate_limit_per_hour`).
+
+Domain verification (token issue and check) is limited per caller with its
+own keys (`domain-token:...`, `domain-check:...`): the user's subject when
+signed in, else the client IP.
+
 Counters live in the `rate_limit_counters` table, incremented with one
 atomic upsert per attempt, so limits survive restarts and are shared by
 every server instance using the same database. Windows are fixed: a
@@ -18,7 +49,9 @@ in-memory limiter.
 
 from __future__ import annotations
 
+import ipaddress
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID
 
 from fastapi import Request
@@ -120,6 +153,29 @@ def _user_id_from_request(request: Request, settings: Settings) -> UUID | None:
     return claims.user_id if claims is not None else None
 
 
+def client_ip(request: Request, trusted_proxy_hops: int) -> str:
+    """The guest's IP: the `X-Forwarded-For` entry `trusted_proxy_hops`
+    positions from the right, else the raw TCP peer.
+
+    Only the rightmost entries were appended by our own proxies; leftmost
+    entries are client-controlled, so they are never used. See the module
+    docstring for the recommended hop count in production.
+    """
+    peer = request.client.host if request.client is not None else "unknown"
+    if trusted_proxy_hops <= 0:
+        return peer
+    # Repeated headers are equivalent to one comma-joined header (RFC 9110).
+    raw = ",".join(request.headers.getlist("x-forwarded-for"))
+    entries = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    if len(entries) < trusted_proxy_hops:
+        return peer
+    candidate = entries[-trusted_proxy_hops]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return peer
+
+
 def rate_limit_key(
     request: Request,
     settings: Settings,
@@ -135,8 +191,27 @@ def rate_limit_key(
         return f"user:{user_id}"
     if principal is not None and credentials is not None:
         return f"token:{credentials.credentials}"
-    host = request.client.host if request.client is not None else "unknown"
-    return f"ip:{host}"
+    return f"ip:{client_ip(request, settings.trusted_proxy_hops)}"
+
+
+def audit_rate_limit_keys(
+    request: Request,
+    settings: Settings,
+    principal: Principal | None,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> list[str]:
+    """Every key an audit run counts against.
+
+    The caller's own key (see `rate_limit_key`), plus the client IP key for
+    demo users: a demo user is new on every demo sign-in, so their IP is the
+    only identity that survives signing in again.
+    """
+    keys = [rate_limit_key(request, settings, principal, credentials)]
+    if principal is not None and principal.demo:
+        ip_key = f"ip:{client_ip(request, settings.trusted_proxy_hops)}"
+        if ip_key not in keys:
+            keys.append(ip_key)
+    return keys
 
 
 def enforce_audit_rate_limit(
@@ -146,10 +221,58 @@ def enforce_audit_rate_limit(
     principal: Principal | None,
     credentials: HTTPAuthorizationCredentials | None,
 ) -> None:
-    """Raise RateLimitedError when the caller has used up their hourly runs."""
-    key = rate_limit_key(request, settings, principal, credentials)
-    if not check_and_record(session, key, settings.audit_rate_limit_per_hour):
+    """Raise RateLimitedError when the caller has used up their hourly runs.
+
+    The attempt is recorded against every key (so no key can be skipped by
+    an earlier rejection) and refused when any of them is over the limit."""
+    keys = audit_rate_limit_keys(request, settings, principal, credentials)
+    results = [check_and_record(session, key, settings.audit_rate_limit_per_hour) for key in keys]
+    if not all(results):
         raise RateLimitedError("Too many audit runs. Try again later.")
+
+
+def demo_login_key(ip: str) -> str:
+    """Rate-limit key for demo sign-ins from one client IP."""
+    return f"demo:ip:{ip}"
+
+
+def enforce_demo_login_rate_limit(session: Session, settings: Settings, ip: str) -> None:
+    """Raise RateLimitedError when this client IP has used up its demo sign-ins."""
+    if not check_and_record(session, demo_login_key(ip), settings.demo_login_rate_limit_per_hour):
+        raise RateLimitedError("Too many demo sign-ins. Try again later.")
+
+
+DomainAction = Literal["token", "check"]
+
+
+def domain_rate_limit_key(
+    request: Request, settings: Settings, principal: Principal | None, action: DomainAction
+) -> str:
+    """`domain-<action>:user:<subject>` when signed in, else `...:ip:<address>`."""
+    if principal is not None:
+        caller = f"user:{principal.subject}"
+    else:
+        caller = f"ip:{client_ip(request, settings.trusted_proxy_hops)}"
+    return f"domain-{action}:{caller}"
+
+
+def enforce_domain_rate_limit(
+    request: Request,
+    settings: Settings,
+    session: Session,
+    principal: Principal | None,
+    action: DomainAction,
+) -> None:
+    """Raise RateLimitedError when the caller has used up their hourly
+    domain verification calls for `action` (token issue or check)."""
+    limit = (
+        settings.domain_token_rate_limit_per_hour
+        if action == "token"
+        else settings.domain_check_rate_limit_per_hour
+    )
+    key = domain_rate_limit_key(request, settings, principal, action)
+    if not check_and_record(session, key, limit):
+        raise RateLimitedError("Too many domain verification requests. Try again later.")
 
 
 def reset(session: Session) -> None:

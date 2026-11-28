@@ -6,6 +6,12 @@ from pydantic import BaseModel, Field, SecretStr
 
 from app.schemas.finding import Finding
 
+# The journey is shop-specific on purpose: it drives the sign up, log in,
+# add to cart and checkout pages of a shop at fixed paths. Apps without
+# those pages get a clear skip note, never a misleading failure finding.
+JOURNEY_NAME = "Shop journey"
+JOURNEY_DESCRIPTION = "shop journey: sign up, log in, add to cart, checkout"
+
 
 class JourneyCredentials(BaseModel):
     """Test account the shop owner provides for the journey.
@@ -39,5 +45,9 @@ class JourneyResult(BaseModel):
     finding, for the first step that failed.
     """
 
+    name: str = JOURNEY_NAME
+    description: str = JOURNEY_DESCRIPTION
     steps: list[JourneyStep] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
+    # Set when the journey did not apply to this app (e.g. no /signup page).
+    skipped_reason: str | None = None

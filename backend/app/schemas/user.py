@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict
 
 
 class User(BaseModel):
-    """A user account. `google_sub` is None for the local demo user."""
+    """A user account. `google_sub` is None for demo users."""
 
     model_config = ConfigDict(from_attributes=True)
 

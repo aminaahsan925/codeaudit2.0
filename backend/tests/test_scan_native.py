@@ -9,8 +9,10 @@ from pathlib import Path
 import pytest
 
 from app.schemas.finding import Confidence, Finding, Severity
-from app.services.scan import run_code_scan
+from app.services.scan import dedupe_findings, run_code_scan
 from app.services.scan.native import scan_native_files
+from app.services.scan.runner import collect_files
+from app.services.scan.vibe import scan_vibe_files
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -366,9 +368,15 @@ def test_every_finding_has_location_snippet_and_guidance() -> None:
 # --- Demo replicas (CONTRACT.md targets) ----------------------------------
 
 
+def _raw_rule_findings(root: Path) -> list[Finding]:
+    """What the native + vibe rules report, before excludes and suppressions."""
+    files = collect_files(root, exclude_patterns=[])
+    return dedupe_findings(scan_native_files(files) + scan_vibe_files(files))
+
+
 def test_demo_broken_replica_findings() -> None:
-    outcome = run_code_scan(FIXTURES / "demo_broken", run_external=False)
-    found = {(f.rule_id, f.severity.value, f.file, f.start_line) for f in outcome.findings}
+    findings = _raw_rule_findings(FIXTURES / "demo_broken")
+    found = {(f.rule_id, f.severity.value, f.file, f.start_line) for f in findings}
     assert found == {
         ("SECRET_KNOWN_PREFIX", "critical", "app.py", 16),
         ("WEAK_PASSWORD_RULE", "medium", "app.py", 29),
@@ -376,8 +384,28 @@ def test_demo_broken_replica_findings() -> None:
     }
 
 
+def test_demo_broken_full_scan_honours_gitleaks_allow() -> None:
+    # Line 16 carries `# gitleaks:allow` (so the repo's own secret scan
+    # passes); the full scan honours the marker and drops that finding.
+    outcome = run_code_scan(FIXTURES / "demo_broken", run_external=False)
+    found = {(f.rule_id, f.file, f.start_line) for f in outcome.findings}
+    assert found == {("WEAK_PASSWORD_RULE", "app.py", 29), ("DEBUG_MODE", "app.py", 18)}
+
+
 def test_demo_fixed_replica_only_cors() -> None:
     outcome = run_code_scan(FIXTURES / "demo_fixed", run_external=False)
     assert [(f.rule_id, f.severity.value) for f in outcome.findings] == [
         ("CORS_WILDCARD", "medium")
     ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}\n",
+        "      DB_PASSWORD: ${DB_PASSWORD:-changeme-in-env}\n",
+        "API_SECRET_TOKEN=$API_SECRET_TOKEN_FROM_CI\n",
+    ],
+)
+def test_secret_rules_skip_environment_interpolation(line: str) -> None:
+    assert _scan(line, "docker-compose.yml") == []

@@ -34,6 +34,11 @@
       },
       "AuditRun": {
         "properties": {
+          "code_checked": {
+            "default": false,
+            "title": "Code Checked",
+            "type": "boolean"
+          },
           "domain_verified": {
             "default": false,
             "title": "Domain Verified",
@@ -62,6 +67,18 @@
             ],
             "title": "Finished At"
           },
+          "heartbeat_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Heartbeat At"
+          },
           "id": {
             "format": "uuid",
             "title": "Id",
@@ -71,6 +88,21 @@
             "default": false,
             "title": "Is Guest",
             "type": "boolean"
+          },
+          "journey_ran": {
+            "default": false,
+            "title": "Journey Ran",
+            "type": "boolean"
+          },
+          "journey_skipped_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JourneySkippedReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "journey_steps": {
             "anyOf": [
@@ -86,6 +118,21 @@
               }
             ],
             "title": "Journey Steps"
+          },
+          "live_checked": {
+            "default": false,
+            "title": "Live Checked",
+            "type": "boolean"
+          },
+          "live_skipped_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LiveSkippedReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "live_url": {
             "anyOf": [
@@ -207,7 +254,13 @@
           "is_guest",
           "journey_steps",
           "previous_run_id",
-          "domain_verified"
+          "domain_verified",
+          "heartbeat_at",
+          "code_checked",
+          "live_checked",
+          "live_skipped_reason",
+          "journey_ran",
+          "journey_skipped_reason"
         ],
         "title": "AuditRun",
         "type": "object"
@@ -225,18 +278,6 @@
       },
       "Body_create_run_api_runs_post": {
         "properties": {
-          "domain_token": {
-            "anyOf": [
-              {
-                "maxLength": 1024,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain Token"
-          },
           "journey_email": {
             "anyOf": [
               {
@@ -323,6 +364,118 @@
         "title": "Confidence",
         "type": "string"
       },
+      "CsrfResponse": {
+        "description": "The CSRF double-submit token, also set as the readable `launchaudit_csrf`\ncookie. Send it back in the `X-CSRF-Token` header on POST, PUT, PATCH and\nDELETE requests made while signed in.",
+        "properties": {
+          "csrf_token": {
+            "title": "Csrf Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "csrf_token"
+        ],
+        "title": "CsrfResponse",
+        "type": "object"
+      },
+      "DomainVerificationRequest": {
+        "additionalProperties": false,
+        "description": "The live URL whose host should be verified. Only the host is used.",
+        "properties": {
+          "url": {
+            "format": "uri",
+            "maxLength": 2083,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "DomainVerificationRequest",
+        "type": "object"
+      },
+      "DomainVerificationStatus": {
+        "description": "Result of fetching `file_url` and comparing it with the stored token.",
+        "properties": {
+          "file_url": {
+            "title": "File Url",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "verified": {
+            "title": "Verified",
+            "type": "boolean"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified At"
+          }
+        },
+        "required": [
+          "host",
+          "file_url",
+          "verified",
+          "verified_at"
+        ],
+        "title": "DomainVerificationStatus",
+        "type": "object"
+      },
+      "DomainVerificationTicket": {
+        "description": "The token to serve and the one URL it must be served at.",
+        "properties": {
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "file_url": {
+            "title": "File Url",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          },
+          "verified": {
+            "default": false,
+            "title": "Verified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "host",
+          "token",
+          "file_url",
+          "expires_at",
+          "verified"
+        ],
+        "title": "DomainVerificationTicket",
+        "type": "object"
+      },
       "ErrorCode": {
         "enum": [
           "bad_request",
@@ -333,6 +486,8 @@
           "payload_too_large",
           "validation_error",
           "rate_limited",
+          "csrf_failed",
+          "artifact_missing",
           "internal_error"
         ],
         "title": "ErrorCode",
@@ -700,6 +855,18 @@
         "title": "HttpEvidence",
         "type": "object"
       },
+      "JourneySkippedReason": {
+        "description": "Why the user journey did not run for a run.",
+        "enum": [
+          "no_live_url",
+          "domain_not_verified",
+          "no_test_login",
+          "journey_failed",
+          "no_shop_signup"
+        ],
+        "title": "JourneySkippedReason",
+        "type": "string"
+      },
       "JourneyStepView": {
         "description": "One journey step as shown on the report.",
         "properties": {
@@ -743,8 +910,18 @@
         "title": "JourneyStepView",
         "type": "object"
       },
+      "LiveSkippedReason": {
+        "description": "Why the live checks did not run for a run.",
+        "enum": [
+          "no_live_url",
+          "domain_not_verified",
+          "live_checks_failed"
+        ],
+        "title": "LiveSkippedReason",
+        "type": "string"
+      },
       "LogoutResponse": {
-        "description": "Sign-out confirmation. The backend expires the session cookie.",
+        "description": "Sign-out confirmation. The backend expires the session and CSRF cookies.",
         "properties": {
           "signed_out": {
             "default": true,
@@ -756,7 +933,7 @@
         "type": "object"
       },
       "MeResponse": {
-        "description": "The authenticated principal.\n\nFor a session sign-in the user fields are filled in; for the development\ntoken stub only `subject` is set (to \"dev\").",
+        "description": "The authenticated principal.\n\nFor a session sign-in `subject` is the user id (the owner key of their\naudit runs) and the user fields are filled in; for the development token\nstub only `subject` is set (to \"dev\").",
         "properties": {
           "demo": {
             "default": false,
@@ -831,7 +1008,7 @@
         "type": "object"
       },
       "ProvidersResponse": {
-        "description": "Which sign-in options actually work right now.",
+        "description": "Which sign-in options actually work right now.\n\n`google`: Google sign-in is configured. `demo`: demo sign-in is enabled\n(always outside production; in production only with DEMO_LOGIN_ENABLED).",
         "properties": {
           "demo": {
             "title": "Demo",
@@ -858,6 +1035,18 @@
             },
             "title": "Counts",
             "type": "object"
+          },
+          "coverage_notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Coverage Notes",
+            "type": "array"
+          },
+          "excluded_from_score": {
+            "default": 0,
+            "title": "Excluded From Score",
+            "type": "integer"
           },
           "findings": {
             "items": {
@@ -904,6 +1093,17 @@
               }
             ],
             "title": "Score Change"
+          },
+          "verdict_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verdict Reason"
           }
         },
         "required": [
@@ -913,26 +1113,17 @@
           "journey_steps",
           "previous_risk_score",
           "resolved_findings",
-          "score_change"
+          "score_change",
+          "coverage_notes",
+          "verdict_reason",
+          "excluded_from_score"
         ],
         "title": "ReportResponse",
         "type": "object"
       },
       "RerunRequest": {
-        "description": "Fresh per-run inputs for a rerun.\n\nJourney credentials are never persisted: a rerun copies only the\nproject name, repo URL and live URL from the original run, so the\ncaller supplies fresh credentials (and a fresh domain token) here.",
+        "description": "Fresh per-run inputs for a rerun.\n\nJourney credentials are never persisted: a rerun copies only the\nproject name, repo URL and live URL from the original run, so the\ncaller supplies fresh credentials here. Domain verification is\nserver-issued and looked up per owner and host, so no token is sent.",
         "properties": {
-          "domain_token": {
-            "anyOf": [
-              {
-                "maxLength": 1024,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domain Token"
-          },
           "journey_email": {
             "anyOf": [
               {
@@ -962,7 +1153,7 @@
         "type": "object"
       },
       "SessionResponse": {
-        "description": "A fresh session: the user it belongs to.\n\nThe token itself is never in the body; the backend sets it as an\nHttpOnly cookie on the response.",
+        "description": "A fresh session: the user it belongs to.\n\nThe token itself is never in the body; the backend sets it as an\nHttpOnly cookie on the response, together with a fresh CSRF cookie.",
         "properties": {
           "demo": {
             "title": "Demo",
@@ -1132,9 +1323,31 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/auth/csrf": {
+      "get": {
+        "description": "Return the CSRF token and (re)set the readable `launchaudit_csrf` cookie.\n\nAn existing well-formed token is kept, so several tabs never invalidate\neach other's token.",
+        "operationId": "csrf_api_auth_csrf_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CsrfResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get the CSRF token",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/auth/demo-login": {
       "post": {
-        "description": "Sign in as the clearly-labelled local demo user. Only available while\nGoogle sign-in is unconfigured; disabled as soon as Google is set up.\nThe session token travels as an HttpOnly cookie, never in the body.",
+        "description": "Sign in as a brand-new, clearly-labelled demo user. Sets the session\nand CSRF cookies; the session token is never in the body. Limited per\nclient IP (429 rate_limited when over).",
         "operationId": "demo_login_api_auth_demo_login_post",
         "responses": {
           "200": {
@@ -1147,6 +1360,16 @@
             },
             "description": "Successful Response"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -1156,6 +1379,16 @@
               }
             },
             "description": "Not Found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
           }
         },
         "summary": "Demo sign-in (no Google account)",
@@ -1166,7 +1399,7 @@
     },
     "/api/auth/google/callback": {
       "get": {
-        "description": "Finish Google sign-in: verify the state, swap the code, sign the user\nin, and send the browser back to the frontend. The session token travels\nas an HttpOnly cookie on the redirect, never in the URL. Every failure\n(Google sent an `error`, a bad state, a failed token exchange or\nverification) redirects to the frontend sign-in page with an error flag\ninstead of returning a JSON error to the browser.",
+        "description": "Finish Google sign-in and send the browser back to the frontend.\n\nSuccess: session and CSRF cookies are set and the browser goes to\n`{FRONTEND_URL}/auth/callback` (no token in the URL). Failure: the browser\ngoes to `{FRONTEND_URL}/sign-in?error=<code>`. The flow cookie is deleted\neither way, so it can be used only once.",
         "operationId": "google_callback_api_auth_google_callback_get",
         "parameters": [
           {
@@ -1241,7 +1474,7 @@
     },
     "/api/auth/google/login": {
       "get": {
-        "description": "Redirect the browser to Google's sign-in page.",
+        "description": "Redirect the browser to Google's sign-in page (state, PKCE S256, nonce).",
         "operationId": "google_login_api_auth_google_login_get",
         "responses": {
           "307": {
@@ -1266,7 +1499,7 @@
     },
     "/api/auth/logout": {
       "post": {
-        "description": "Sign out: expire the session cookie. The token itself is stateless,\nso there is nothing else to clear server-side.",
+        "description": "Sign out: expire the session and CSRF cookies. The token itself is\nstateless, so there is nothing else to clear server-side.",
         "operationId": "logout_api_auth_logout_post",
         "responses": {
           "200": {
@@ -1278,6 +1511,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
           }
         },
         "summary": "Sign out",
@@ -1324,7 +1567,7 @@
     },
     "/api/auth/providers": {
       "get": {
-        "description": "Which sign-in options actually work: Google when it is configured,\ndemo sign-in only while Google is not.",
+        "description": "Which sign-in options actually work in this deployment.",
         "operationId": "providers_api_auth_providers_get",
         "responses": {
           "200": {
@@ -1341,6 +1584,158 @@
         "summary": "Available sign-in providers",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/api/domains/verification": {
+      "post": {
+        "operationId": "request_verification_token_api_domains_verification_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DomainVerificationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainVerificationTicket"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get a domain verification token for a live URL",
+        "tags": [
+          "domains"
+        ]
+      }
+    },
+    "/api/domains/verification/check": {
+      "post": {
+        "operationId": "check_verification_api_domains_verification_check_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DomainVerificationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainVerificationStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Check that the live URL's host serves its verification token",
+        "tags": [
+          "domains"
         ]
       }
     },
@@ -1579,6 +1974,11 @@
             "description": "Validation Error"
           }
         },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
         "summary": "Get an audit run",
         "tags": [
           "runs"
@@ -1606,6 +2006,24 @@
             "schema": {
               "title": "Name",
               "type": "string"
+            }
+          },
+          {
+            "description": "Share token for public access",
+            "in": "query",
+            "name": "token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Share token for public access",
+              "title": "Token"
             }
           }
         ],
@@ -1639,6 +2057,11 @@
             "description": "Validation Error"
           }
         },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
         "summary": "Get a run artifact",
         "tags": [
           "runs"
@@ -1692,6 +2115,11 @@
             "description": "Validation Error"
           }
         },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
         "summary": "Full report for a run",
         "tags": [
           "reports"

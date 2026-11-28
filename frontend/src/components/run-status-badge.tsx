@@ -2,6 +2,7 @@ import {
   CircleCheck,
   CircleMinus,
   Clock,
+  Hourglass,
   LoaderCircle,
   OctagonX,
   type LucideIcon,
@@ -20,7 +21,7 @@ const config: Record<
   },
   running: {
     icon: LoaderCircle,
-    tone: "bg-muted text-foreground border-border",
+    tone: "bg-brand-soft text-brand-fg border-brand/30",
     spin: true,
   },
   succeeded: {
@@ -37,17 +38,31 @@ const config: Record<
   },
 };
 
+/** A run that says it is going but has gone quiet. */
+const stalledConfig: { icon: LucideIcon; tone: string; spin?: boolean; label: string } = {
+  icon: Hourglass,
+  tone: "bg-verdict-fix-tint text-verdict-fix-fg border-verdict-fix/45",
+  label: "Not responding",
+};
+
+/**
+ * The run status as a word plus an icon, so it never relies on colour.
+ * `stalled` marks a queued or running run that seems stuck.
+ */
 export function RunStatusBadge({
   status,
+  stalled = false,
   className,
 }: {
   status: AuditRunStatus;
+  stalled?: boolean;
   className?: string;
 }) {
-  const { icon: Icon, tone, spin } = config[status];
+  const showStalled = stalled && (status === "running" || status === "queued");
+  const { icon: Icon, tone, spin } = showStalled ? stalledConfig : config[status];
   return (
     <span
-      data-status={status}
+      data-status={showStalled ? "stalled" : status}
       className={cn(
         "inline-flex h-6 items-center gap-1.5 rounded-sm border px-2 text-xs font-semibold whitespace-nowrap",
         tone,
@@ -56,9 +71,9 @@ export function RunStatusBadge({
     >
       <Icon
         aria-hidden="true"
-        className={cn("size-3.5 shrink-0", spin && "animate-spin")}
+        className={cn("size-3.5 shrink-0", spin && "motion-safe:animate-spin")}
       />
-      {RUN_STATUS_LABEL[status]}
+      {showStalled ? stalledConfig.label : RUN_STATUS_LABEL[status]}
     </span>
   );
 }

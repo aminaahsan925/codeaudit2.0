@@ -1,10 +1,13 @@
 import { z } from "zod";
 
+import type { AuditRun } from "@/lib/api";
+
 /*
-  Run history lives in the browser, not the API: GET /api/runs needs a
-  bearer token and this build has no login UI, so the history page lists
-  the runs this browser created, stored at creation time. A run stays
-  reachable from its link even on a browser that never stored it.
+  Run history has two sources. This browser records every run it creates
+  (guest runs included) in localStorage at creation time. A signed-in user
+  also gets their account's runs from GET /api/runs. The history page
+  merges both (see mergeRunHistory). A run stays reachable from its link
+  even on a browser that never stored it.
 */
 
 export const RUNS_STORAGE_KEY = "launchaudit:runs:v1";
@@ -130,4 +133,73 @@ export function removeStoredRun(id: string): StoredRun[] {
   const next = readStorage().filter((item) => item.id !== id);
   writeStorage(next);
   return loadStoredRuns();
+}
+
+/** One row of the merged history: a run from this browser, the account, or both. */
+export interface HistoryItem {
+  id: string;
+  projectName: string;
+  /** ISO timestamp the list is ordered by; null when the run has not started yet. */
+  createdAt: string | null;
+  /** Stored in this browser, so it can be removed from this browser's history. */
+  isLocal: boolean;
+  /** The run as the account list returned it; absent for browser-only runs. */
+  serverRun?: AuditRun;
+}
+
+/** Milliseconds for sorting; null for a missing or unparseable timestamp. */
+function timeOf(iso: string | null): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Merges this browser's stored runs with the signed-in user's account runs:
+ * one row per run id, newest first. A run in both keeps the account's live
+ * data and this browser's creation time. Account runs without a start time
+ * (still queued) sort to the top, since they were created moments ago.
+ * Pass `serverRuns` undefined when signed out or the account list failed.
+ */
+export function mergeRunHistory(
+  localRuns: readonly StoredRun[],
+  serverRuns?: readonly AuditRun[],
+): HistoryItem[] {
+  const byId = new Map<string, HistoryItem>();
+
+  for (const run of serverRuns ?? []) {
+    if (byId.has(run.id)) continue;
+    byId.set(run.id, {
+      id: run.id,
+      projectName: run.project_name,
+      createdAt: run.started_at ?? run.finished_at ?? null,
+      isLocal: false,
+      serverRun: run,
+    });
+  }
+
+  for (const stored of localRuns) {
+    const existing = byId.get(stored.id);
+    if (existing) {
+      existing.isLocal = true;
+      existing.createdAt = stored.createdAt;
+      continue;
+    }
+    byId.set(stored.id, {
+      id: stored.id,
+      projectName: stored.projectName,
+      createdAt: stored.createdAt,
+      isLocal: true,
+    });
+  }
+
+  // Array.prototype.sort is stable, so equal times keep the API's order.
+  return [...byId.values()].sort((a, b) => {
+    const ta = timeOf(a.createdAt);
+    const tb = timeOf(b.createdAt);
+    if (ta === tb) return 0;
+    if (ta === null) return -1;
+    if (tb === null) return 1;
+    return tb - ta;
+  });
 }

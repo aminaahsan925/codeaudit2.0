@@ -117,3 +117,58 @@ def test_headers_on_500(make_client: MakeClient, production: bool) -> None:
     assert response.headers["content-security-policy"] == CONTENT_SECURITY_POLICY
     assert response.headers["cache-control"] == "no-store"
     assert ("strict-transport-security" in response.headers) is production
+
+
+def _assert_hardened(response: Any, *, production: bool) -> None:
+    headers = response.headers
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["x-frame-options"] == "DENY"
+    assert headers["referrer-policy"] == "no-referrer"
+    assert headers["permissions-policy"] == "camera=(), microphone=(), geolocation=()"
+    assert headers["content-security-policy"] == CONTENT_SECURITY_POLICY
+    if production:
+        assert headers["strict-transport-security"] == HSTS_VALUE
+    else:
+        assert "strict-transport-security" not in headers
+
+
+@pytest.mark.parametrize("production", [False, True])
+@pytest.mark.parametrize(
+    ("method", "path", "kwargs", "status"),
+    [
+        ("GET", "/api/health", {}, 200),
+        ("GET", "/api/missing", {}, 404),
+        ("GET", "/api/openapi.json", {}, None),
+        ("POST", "/api/health", {}, 405),
+        ("POST", "/api/_test/body", {"content": b"x" * 50}, 413),
+        ("GET", "/api/_test/boom", {}, 500),
+        (
+            "OPTIONS",
+            "/api/health",
+            {
+                "headers": {
+                    "Origin": "https://evil.example.com",
+                    "Access-Control-Request-Method": "GET",
+                }
+            },
+            400,
+        ),
+    ],
+)
+def test_hardening_headers_on_every_response_kind(
+    make_client: MakeClient,
+    production: bool,
+    method: str,
+    path: str,
+    kwargs: dict[str, Any],
+    status: int | None,
+) -> None:
+    overrides = PRODUCTION if production else {}
+    client = make_client(routes=ROUTES, max_request_bytes=10, **overrides)
+
+    response = client.request(method, path, **kwargs)
+
+    if status is None:  # the schema exists only outside production
+        status = 404 if production else 200
+    assert response.status_code == status
+    _assert_hardened(response, production=production)

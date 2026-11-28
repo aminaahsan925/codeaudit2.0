@@ -18,6 +18,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -31,9 +32,28 @@ from app.core.config import Settings
 from app.models import Base
 from app.repositories.audit_runs import AuditRunRepository
 from app.repositories.findings import FindingRepository
-from app.schemas.audit_run import AuditRun, AuditRunStatus, Verdict
-from app.schemas.finding import Finding, FindingStatus
+from app.schemas.audit_run import (
+    AuditRun,
+    AuditRunStatus,
+    JourneySkippedReason,
+    LiveSkippedReason,
+    Verdict,
+)
+from app.schemas.finding import (
+    Confidence,
+    Finding,
+    FindingCategory,
+    FindingEngine,
+    FindingStatus,
+    Severity,
+)
+from app.services.journeys.models import JourneyResult, JourneyStep, JourneyStepStatus
+from app.services.live import LiveCheckResult
+from app.services.report.report import build_report
 from app.services.runs import execute_run
+from app.services.runs import runner as runner_module
+from app.services.runs.runner import TIMEOUT_MESSAGE, TOO_LARGE_MESSAGE
+from app.services.scan import ScanLimitError, ScanOutcome
 
 SettingsFactory = Callable[..., Settings]
 
@@ -550,3 +570,519 @@ def test_default_review_sets_ai_verdicts(
     findings = _get_findings(session_factory, run.id)
     assert findings
     assert all(finding.ai_verdict is not None for finding in findings)
+
+
+# ------------------------------------------------- coverage and verdicts
+
+
+def _settings_with(settings_factory: SettingsFactory, tmp_path: Path, **overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "database_url": f"sqlite:///{tmp_path / 'runs.db'}",
+        "artifact_dir": tmp_path / "artifacts",
+        "allow_loopback_live_checks": True,
+    }
+    values.update(overrides)
+    return settings_factory(**values)
+
+
+def _code_finding(file: str, severity: Severity = Severity.CRITICAL) -> Finding:
+    return Finding(
+        id=uuid4(),
+        rule_id="SECRET_KNOWN_PREFIX",
+        engine=FindingEngine.NATIVE,
+        category=FindingCategory.SECRETS,
+        severity=severity,
+        confidence=Confidence.LOW,
+        title="Planted secret",
+        file=file,
+        start_line=1,
+        end_line=1,
+    )
+
+
+def _stub_live(monkeypatch: pytest.MonkeyPatch, result: LiveCheckResult | Exception) -> None:
+    def fake_live(*_args: Any, **_kwargs: Any) -> LiveCheckResult:
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(runner_module, "run_live_checks_detailed", fake_live)
+
+
+def _stub_journey(monkeypatch: pytest.MonkeyPatch, result: JourneyResult | Exception) -> None:
+    def fake_journey(*_args: Any, **_kwargs: Any) -> JourneyResult:
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(runner_module, "run_journey", fake_journey)
+
+
+def test_coverage_without_live_url(
+    session_factory: Callable[[], Session], run_settings: Settings, tmp_path: Path
+) -> None:
+    run = _create_run(session_factory)
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.SUCCEEDED
+    assert finished.code_checked is True
+    assert finished.live_checked is False
+    assert finished.live_skipped_reason == LiveSkippedReason.NO_LIVE_URL
+    assert finished.journey_ran is False
+    assert finished.journey_skipped_reason == JourneySkippedReason.NO_LIVE_URL
+    # No live URL asked for: the verdict follows the score as before.
+    assert finished.risk_score == 1.0
+    assert finished.verdict == Verdict.LAUNCH
+    report = build_report(finished, [], None, None, None)
+    assert report.coverage_notes == []
+    assert report.verdict_reason is None
+
+
+def test_unverified_live_url_never_launches(
+    session_factory: Callable[[], Session], run_settings: Settings, tmp_path: Path
+) -> None:
+    # Low-risk code plus a live URL that cannot be verified: the score alone
+    # says "launch", but the live site was never checked.
+    run = _create_run(session_factory, live_url="https://example.com")
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+        journey_email=_fresh_email(),
+        journey_password=TEST_PASSWORD,
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.SUCCEEDED
+    assert finished.risk_score == 1.0
+    assert finished.verdict == Verdict.FIX_FIRST
+    assert finished.code_checked is True
+    assert finished.live_checked is False
+    assert finished.live_skipped_reason == LiveSkippedReason.DOMAIN_NOT_VERIFIED
+    assert finished.journey_ran is False
+    assert finished.journey_skipped_reason == JourneySkippedReason.DOMAIN_NOT_VERIFIED
+
+    report = build_report(finished, _get_findings(session_factory, run.id), None, None, None)
+    assert "Live site not checked: domain not verified" in report.coverage_notes
+    assert report.verdict_reason is not None
+    assert "domain not verified" in report.verdict_reason
+    assert report.run.live_skipped_reason == LiveSkippedReason.DOMAIN_NOT_VERIFIED
+
+
+def test_unreachable_live_site_is_live_checks_failed(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_live(monkeypatch, LiveCheckResult(status="skipped", skipped_reason="unreachable"))
+    run = _create_run(session_factory, live_url="http://127.0.0.1:9")
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.domain_verified is True
+    assert finished.live_checked is False
+    assert finished.live_skipped_reason == LiveSkippedReason.LIVE_CHECKS_FAILED
+    assert finished.journey_skipped_reason == JourneySkippedReason.NO_TEST_LOGIN
+    assert finished.verdict == Verdict.FIX_FIRST
+
+
+def test_live_check_crash_is_live_checks_failed(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_live(monkeypatch, RuntimeError("boom"))
+    run = _create_run(session_factory, live_url="http://127.0.0.1:9")
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.SUCCEEDED
+    assert finished.live_skipped_reason == LiveSkippedReason.LIVE_CHECKS_FAILED
+    assert finished.verdict != Verdict.LAUNCH
+
+
+def test_checked_live_site_and_journey_allow_launch(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_live(monkeypatch, LiveCheckResult(status="done"))
+    _stub_journey(
+        monkeypatch,
+        JourneyResult(steps=[JourneyStep(name="Sign up", status=JourneyStepStatus.PASSED)]),
+    )
+    run = _create_run(session_factory, live_url="http://127.0.0.1:9")
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+        journey_email=_fresh_email(),
+        journey_password=TEST_PASSWORD,
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.live_checked is True
+    assert finished.live_skipped_reason is None
+    assert finished.journey_ran is True
+    assert finished.journey_skipped_reason is None
+    assert finished.verdict == Verdict.LAUNCH
+    report = build_report(finished, [], finished.journey_steps, None, None)
+    assert report.coverage_notes == []
+    assert report.verdict_reason is None
+
+
+def test_journey_crash_is_journey_failed(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_live(monkeypatch, LiveCheckResult(status="done"))
+    _stub_journey(monkeypatch, RuntimeError("browser died"))
+    run = _create_run(session_factory, live_url="http://127.0.0.1:9")
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+        journey_email=_fresh_email(),
+        journey_password=TEST_PASSWORD,
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.SUCCEEDED
+    assert finished.live_checked is True
+    assert finished.journey_ran is False
+    assert finished.journey_skipped_reason == JourneySkippedReason.JOURNEY_FAILED
+
+
+def test_test_path_findings_are_reported_but_not_scored(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    planted = [_code_finding("tests/test_app.py"), _code_finding("fixtures/leaky/app.py")]
+    monkeypatch.setattr(
+        runner_module, "run_code_scan", lambda _tree, **_kwargs: ScanOutcome(findings=list(planted))
+    )
+    run = _create_run(session_factory)
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.SUCCEEDED
+    assert finished.risk_score == 0.0
+    assert finished.verdict == Verdict.LAUNCH
+    findings = _get_findings(session_factory, run.id)
+    assert {f.file for f in findings} == {"tests/test_app.py", "fixtures/leaky/app.py"}
+    assert build_report(finished, findings, None, None, None).excluded_from_score == 2
+
+
+def test_scan_limit_error_has_user_facing_message(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def too_big(_tree: Path, **_kwargs: Any) -> ScanOutcome:
+        raise ScanLimitError("Scanned tree exceeds 2000 files")
+
+    monkeypatch.setattr(runner_module, "run_code_scan", too_big)
+    run = _create_run(session_factory)
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.FAILED
+    assert finished.error == TOO_LARGE_MESSAGE
+    assert "too large" in finished.error
+    assert "2000" not in finished.error
+
+
+def test_real_scan_limit_is_user_facing(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.scan import runner as scan_runner
+
+    monkeypatch.setattr(scan_runner, "MAX_TREE_FILES", 1)
+    run = _create_run(session_factory)
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("broken", tmp_path / "broken.zip"),
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.FAILED
+    assert finished.error == TOO_LARGE_MESSAGE
+
+
+# --------------------------------------------------- heartbeat and timeout
+
+
+def test_progress_records_heartbeat(
+    session_factory: Callable[[], Session], run_settings: Settings, tmp_path: Path
+) -> None:
+    run = _create_run(session_factory)
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.heartbeat_at is not None
+    assert finished.started_at is not None
+    assert finished.heartbeat_at >= finished.started_at
+
+
+def _wait_until(condition: Callable[[], bool], timeout: float = 15.0) -> bool:
+    """Poll a condition (bounded); never a fixed sleep the test depends on."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return condition()
+
+
+def _heartbeat(session_factory: Callable[[], Session], run_id: UUID) -> datetime | None:
+    current = _get_run(session_factory, run_id)
+    assert current is not None
+    return current.heartbeat_at
+
+
+def test_heartbeat_ticks_during_a_long_stage(
+    session_factory: Callable[[], Session],
+    settings_factory: SettingsFactory,
+    tmp_path: Path,
+) -> None:
+    settings = _settings_with(settings_factory, tmp_path, run_heartbeat_seconds=1)
+    ticked: list[bool] = []
+
+    def slow_review(findings: list[Finding]) -> None:
+        # No progress update happens during this stage, so only the
+        # heartbeat thread can move heartbeat_at forward.
+        before = _heartbeat(session_factory, run.id)
+        assert before is not None
+        ticked.append(_wait_until(lambda: (_heartbeat(session_factory, run.id) or before) > before))
+
+    run = _create_run(session_factory)
+    execute_run(
+        run.id,
+        settings,
+        slow_review,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+
+    assert ticked == [True]
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.SUCCEEDED
+
+
+def test_guard_heartbeat_writes_and_detects_abandoned_run(
+    session_factory: Callable[[], Session], run_settings: Settings
+) -> None:
+    old = datetime.now(UTC) - timedelta(minutes=5)
+    run = _create_run(session_factory, status=AuditRunStatus.RUNNING, heartbeat_at=old)
+    guard = runner_module._RunGuard(run.id, run_settings, session_factory)
+
+    guard._beat()
+    beat = _heartbeat(session_factory, run.id)
+    assert beat is not None
+    assert beat > old
+    guard.check()  # still alive: no exception
+
+    with session_factory() as session:
+        AuditRunRepository(session).fail_if_active(
+            run.id, error="Stale.", finished_at=datetime.now(UTC)
+        )
+        session.commit()
+    guard._beat()
+    with pytest.raises(runner_module.RunAbandonedError):
+        guard.check()
+
+
+def test_guard_thread_fails_run_at_deadline(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(runner_module, "_clock", lambda: clock[0])
+    run = _create_run(session_factory, status=AuditRunStatus.RUNNING)
+    guard = runner_module._RunGuard(run.id, run_settings, session_factory)
+    clock[0] = run_settings.run_timeout_seconds + 1.0
+
+    guard.start()
+    guard._thread.join(timeout=10)
+
+    assert not guard._thread.is_alive()
+    assert guard.expired()
+    with pytest.raises(runner_module.RunTimedOutError):
+        guard.check()
+    failed = _get_run(session_factory, run.id)
+    assert failed is not None
+    assert failed.status == AuditRunStatus.FAILED
+    assert failed.error == TIMEOUT_MESSAGE
+
+
+def test_timeout_fails_run_and_drops_late_results(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A fake clock: the run passes its deadline while the AI review stage
+    # is busy. The next checkpoint stops it and its findings are dropped.
+    clock = [0.0]
+    monkeypatch.setattr(runner_module, "_clock", lambda: clock[0])
+
+    def slow_review(findings: list[Finding]) -> None:
+        clock[0] = run_settings.run_timeout_seconds + 1.0
+
+    run = _create_run(session_factory)
+    execute_run(
+        run.id,
+        run_settings,
+        slow_review,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.FAILED
+    assert finished.error == TIMEOUT_MESSAGE
+    assert finished.verdict is None
+    assert finished.progress == 85
+    assert _get_findings(session_factory, run.id) == []
+
+
+def test_run_failed_elsewhere_keeps_its_failure(
+    session_factory: Callable[[], Session], run_settings: Settings, tmp_path: Path
+) -> None:
+    # A stale check fails the run while the worker is still busy: the late
+    # results are dropped and the failure stands.
+    def failing_elsewhere(findings: list[Finding]) -> None:
+        with session_factory() as session:
+            AuditRunRepository(session).fail_if_active(
+                run.id, error="Stopped elsewhere.", finished_at=datetime.now(UTC)
+            )
+            session.commit()
+
+    run = _create_run(session_factory)
+    execute_run(
+        run.id,
+        run_settings,
+        failing_elsewhere,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.FAILED
+    assert finished.error == "Stopped elsewhere."
+    assert _get_findings(session_factory, run.id) == []
+
+
+def test_run_that_is_not_queued_is_not_started(
+    session_factory: Callable[[], Session], run_settings: Settings, tmp_path: Path
+) -> None:
+    run = _create_run(session_factory, status=AuditRunStatus.FAILED, error="Swept.")
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+    )
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.FAILED
+    assert finished.error == "Swept."
+    assert finished.started_at is None
+
+
+def test_journey_that_does_not_apply_is_no_shop_signup(
+    session_factory: Callable[[], Session],
+    run_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_live(monkeypatch, LiveCheckResult(status="done"))
+    _stub_journey(
+        monkeypatch,
+        JourneyResult(
+            steps=[JourneyStep(name="Sign up", status=JourneyStepStatus.SKIPPED)],
+            skipped_reason="No /signup page.",
+        ),
+    )
+    run = _create_run(session_factory, live_url="http://127.0.0.1:9")
+    execute_run(
+        run.id,
+        run_settings,
+        session_factory=session_factory,
+        upload_path=_zip_demo_tree("fixed", tmp_path / "fixed.zip"),
+        journey_email=_fresh_email(),
+        journey_password=TEST_PASSWORD,
+    )
+
+    finished = _get_run(session_factory, run.id)
+    assert finished is not None
+    assert finished.status == AuditRunStatus.SUCCEEDED
+    assert finished.journey_ran is False
+    assert finished.journey_skipped_reason == JourneySkippedReason.NO_SHOP_SIGNUP
+    # A shop journey that does not apply does not block launch.
+    assert finished.verdict == Verdict.LAUNCH
+    steps = _get_journey_steps(session_factory, run.id)
+    assert steps is not None
+    assert [step["status"] for step in steps] == ["skipped"]
+    report = build_report(finished, [], steps, None, None)
+    assert report.coverage_notes == ["User journey not run: the app has no shop sign-up page"]

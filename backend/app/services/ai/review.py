@@ -13,31 +13,70 @@ the AI output is dropped and the finding gets rule-based review. Only
 findings WITH a code snippet go to the model; live and journey findings
 have no code to quote, so they get rule-based review directly.
 
+Limits, so a provider outage cannot stall a run: at most
+MAX_AI_REVIEWED_FINDINGS findings (highest severity first) go to a model,
+the whole model stage has a time budget of AI_REVIEW_BUDGET_SECONDS (each
+call's timeout is capped by what is left), and a provider that fails
+MAX_CONSECUTIVE_PROVIDER_FAILURES times in a row is not called again for
+the run. Every other finding keeps the engine verdict (rule-based review).
+The model names are the GEMINI_MODEL / GROQ_MODEL constants below.
+
+Obvious noise is never "confirmed" (see rules.noise_review): placeholder
+or test secrets, lines with a suppression marker, and findings from test,
+fixture or example files. They skip the model, and the same guard runs
+again after every review path in case a model "confirms" one anyway.
+
 A report is always produced: reviewing one finding never raises, and a
 failure never stops the rest. API keys come from `Settings` only, never
-from the environment, and are never logged.
+from the environment, and are never logged. The Gemini key is sent in a
+header, never in the URL.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import httpx
 from pydantic import SecretStr
 
 from app.core.config import Settings
-from app.schemas.finding import AIVerdict, AIVerdictLabel, Finding
+from app.schemas.finding import AIVerdict, AIVerdictLabel, Finding, Severity
 
-from .rules import MAX_SNIPPET, rule_based_review
+from .rules import MAX_SNIPPET, noise_review, rule_based_review
 
-GEMINI_MODEL = "gemini-2.0-flash"
-GEMINI_URL = (
-    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-)
+# Model names: change here to move to a newer model.
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GROQ_MODEL = "llama-3.3-70b-versatile"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-TIMEOUT = 10.0
+TIMEOUT = 10.0  # per provider call
+
+# Review limits (see module docstring).
+MAX_AI_REVIEWED_FINDINGS = 30
+AI_REVIEW_BUDGET_SECONDS = 60.0
+MAX_CONSECUTIVE_PROVIDER_FAILURES = 3
+# Below this many seconds left, a model call is not worth starting.
+MIN_CALL_SECONDS = 1.0
+
+_SEVERITY_RANK = {
+    Severity.CRITICAL: 0,
+    Severity.HIGH: 1,
+    Severity.MEDIUM: 2,
+    Severity.LOW: 3,
+}
+
+# Monotonic clock; tests replace it to simulate a slow provider.
+_clock: Callable[[], float] = time.monotonic
+
+
+def gemini_url(model: str | None = None) -> str:
+    """The generateContent URL for a Gemini model (GEMINI_MODEL by default)."""
+    return f"{GEMINI_BASE_URL}/{model or GEMINI_MODEL}:generateContent"
+
 
 AI_FIX_HEADING = "## AI suggested fix"
 RULE_FIX_HEADING = "## Suggested fix"
@@ -88,18 +127,23 @@ def _prompt(finding: Finding) -> str:
         '"likely false positive"), explanation (one or two plain-English '
         "sentences), fixed_snippet (a short corrected code snippet), "
         "quote (the exact code from the snippet below that the finding "
-        "refers to, copied word for word). "
+        'refers to, copied word for word). Answer "likely false positive" '
+        "when the value is a placeholder or test value, or the file is a "
+        "test, fixture or example. "
         f"Rule: {finding.rule_id}. Title: {finding.title}. "
         f"Where: {where}. Code snippet:\n{snippet}"
     )
 
 
-def _gemini_review(finding: Finding, api_key: str, client: httpx.Client) -> dict | None:
+def _gemini_review(
+    finding: Finding, api_key: str, client: httpx.Client, timeout: float = TIMEOUT
+) -> dict | None:
     try:
         response = client.post(
-            GEMINI_URL,
-            params={"key": api_key},
+            gemini_url(),
+            headers={"x-goog-api-key": api_key},
             json={"contents": [{"parts": [{"text": _prompt(finding)}]}]},
+            timeout=timeout,
         )
         response.raise_for_status()
         data = response.json()
@@ -107,13 +151,14 @@ def _gemini_review(finding: Finding, api_key: str, client: httpx.Client) -> dict
     except Exception:
         # Any provider error (network, HTTP status, bad payload) means the
         # next provider (or rule-based review) takes over. Nothing is
-        # logged here: an exception could carry the request URL, which for
-        # Gemini includes the API key.
+        # logged here: provider errors never reach logs or reports.
         return None
     return _parse_ai_json(text)
 
 
-def _groq_review(finding: Finding, api_key: str, client: httpx.Client) -> dict | None:
+def _groq_review(
+    finding: Finding, api_key: str, client: httpx.Client, timeout: float = TIMEOUT
+) -> dict | None:
     try:
         response = client.post(
             GROQ_URL,
@@ -123,6 +168,7 @@ def _groq_review(finding: Finding, api_key: str, client: httpx.Client) -> dict |
                 "messages": [{"role": "user", "content": _prompt(finding)}],
                 "temperature": 0,
             },
+            timeout=timeout,
         )
         response.raise_for_status()
         data = response.json()
@@ -146,20 +192,50 @@ def _usable_verdict(result: dict | None) -> AIVerdictLabel | None:
     return _VERDICTS.get(str(result.get("verdict") or "").strip().lower())
 
 
+ProviderFn = Callable[[Finding, str, httpx.Client, float], "dict | None"]
+
+
+@dataclass
+class _ReviewBudget:
+    """Shared limits for one review_findings call."""
+
+    deadline: float
+    failures: dict[str, int] = field(default_factory=dict)
+
+    def remaining(self) -> float:
+        return self.deadline - _clock()
+
+    def call_timeout(self) -> float | None:
+        """Timeout for the next call, or None when the budget is spent."""
+        left = self.remaining()
+        if left < MIN_CALL_SECONDS:
+            return None
+        return min(TIMEOUT, left)
+
+    def provider_down(self, name: str) -> bool:
+        return self.failures.get(name, 0) >= MAX_CONSECUTIVE_PROVIDER_FAILURES
+
+    def record(self, name: str, *, ok: bool) -> None:
+        self.failures[name] = 0 if ok else self.failures.get(name, 0) + 1
+
+
 def _provider_review(
-    finding: Finding, settings: Settings, client: httpx.Client
+    finding: Finding, settings: Settings, client: httpx.Client, budget: _ReviewBudget
 ) -> tuple[dict, AIVerdictLabel] | None:
     """Try each configured provider in order; None if none yields a verdict."""
-    gemini_key = _key(settings.gemini_api_key)
-    if gemini_key:
-        result = _gemini_review(finding, gemini_key, client)
+    providers: list[tuple[str, str | None, ProviderFn]] = [
+        ("gemini", _key(settings.gemini_api_key), _gemini_review),
+        ("groq", _key(settings.groq_api_key), _groq_review),
+    ]
+    for name, api_key, call in providers:
+        if not api_key or budget.provider_down(name):
+            continue
+        timeout = budget.call_timeout()
+        if timeout is None:
+            return None
+        result = call(finding, api_key, client, timeout)
         verdict = _usable_verdict(result)
-        if result is not None and verdict is not None:
-            return result, verdict
-    groq_key = _key(settings.groq_api_key)
-    if groq_key:
-        result = _groq_review(finding, groq_key, client)
-        verdict = _usable_verdict(result)
+        budget.record(name, ok=result is not None)
         if result is not None and verdict is not None:
             return result, verdict
     return None
@@ -190,12 +266,31 @@ def _fallback_review(finding: Finding) -> None:
         )
 
 
-def _review_one(finding: Finding, settings: Settings, client: httpx.Client) -> None:
+def _enforce_noise_guard(finding: Finding) -> None:
+    """Never leave obvious noise "confirmed", whatever path reviewed it."""
+    try:
+        guarded = noise_review(finding)
+    except Exception:
+        return
+    if guarded is None:
+        return
+    current = finding.ai_verdict
+    if current is None or current.verdict == AIVerdictLabel.CONFIRMED:
+        finding.ai_verdict = guarded
+
+
+def _review_one(
+    finding: Finding,
+    settings: Settings,
+    client: httpx.Client,
+    budget: _ReviewBudget | None,
+) -> None:
+    """Review one finding; `budget` None means no model call (engine verdict)."""
     snippet = finding.snippet
-    if not snippet:
+    if not snippet or budget is None or noise_review(finding) is not None:
         _apply_rule_based(finding)
         return
-    reviewed = _provider_review(finding, settings, client)
+    reviewed = _provider_review(finding, settings, client, budget)
     if reviewed is None:
         _apply_rule_based(finding)
         return
@@ -214,16 +309,28 @@ def _review_one(finding: Finding, settings: Settings, client: httpx.Client) -> N
         _append_fix(finding, AI_FIX_HEADING, fixed)
 
 
+def _model_candidates(findings: list[Finding]) -> set[int]:
+    """Indices a model may review: MAX_AI_REVIEWED_FINDINGS, worst first."""
+    eligible = [index for index, finding in enumerate(findings) if finding.snippet]
+    eligible.sort(key=lambda index: _SEVERITY_RANK.get(findings[index].severity, 99))
+    return set(eligible[:MAX_AI_REVIEWED_FINDINGS])
+
+
 def review_findings(findings: list[Finding], settings: Settings) -> list[Finding]:
     """Set `ai_verdict` (and fix snippets) on every finding, in place.
 
     Returns the same list. A failure reviewing one finding never raises
-    and never stops the rest; that finding gets rule-based review.
+    and never stops the rest; that finding gets rule-based review. Only
+    the MAX_AI_REVIEWED_FINDINGS highest-severity findings with a snippet
+    can reach a model, within AI_REVIEW_BUDGET_SECONDS overall.
     """
+    candidates = _model_candidates(findings)
+    budget = _ReviewBudget(deadline=_clock() + AI_REVIEW_BUDGET_SECONDS)
     with httpx.Client(timeout=TIMEOUT, trust_env=False) as client:
-        for finding in findings:
+        for index, finding in enumerate(findings):
             try:
-                _review_one(finding, settings, client)
+                _review_one(finding, settings, client, budget if index in candidates else None)
             except Exception:
                 _fallback_review(finding)
+            _enforce_noise_guard(finding)
     return findings

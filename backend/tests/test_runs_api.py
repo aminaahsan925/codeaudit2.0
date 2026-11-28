@@ -25,7 +25,7 @@ from app.api.routers import runs as runs_router
 from app.core.config import Settings
 from app.core.ratelimit import check_and_record
 from app.core.ratelimit import reset as reset_rate_limits
-from app.core.security import issue_session_token
+from app.core.security import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, issue_session_token
 from app.db import get_db
 from app.main import create_app
 from app.models import Base
@@ -35,6 +35,7 @@ SettingsFactory = Callable[..., Settings]
 
 TEST_PASSWORD = "TestPass123"  # noqa: S105 - test-only journey password
 TEST_DOMAIN_TOKEN = "verify-me"  # noqa: S105 - test-only domain token
+TEST_CSRF = "csrf-test-value"
 
 
 def _zip_bytes(files: dict[str, str]) -> bytes:
@@ -297,10 +298,11 @@ def test_cookie_session_user_has_own_rate_limit_bucket(
         demo=False,
     )
     payload = {"project_name": "Shop", "repo_url": "https://github.com/example/shop"}
-    cookies = {"launchaudit_session": token}
+    cookies = {"launchaudit_session": token, CSRF_COOKIE_NAME: TEST_CSRF}
+    csrf = {CSRF_HEADER_NAME: TEST_CSRF}
 
-    assert client.post("/api/runs", data=payload, cookies=cookies).status_code == 201
-    response = client.post("/api/runs", data=payload, cookies=cookies)
+    assert client.post("/api/runs", data=payload, cookies=cookies, headers=csrf).status_code == 201
+    response = client.post("/api/runs", data=payload, cookies=cookies, headers=csrf)
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "rate_limited"
 
@@ -421,17 +423,20 @@ def test_rerun_copies_inputs_and_links_previous(
     assert rerun_call["run_id"] == UUID(body["id"])
     assert rerun_call["journey_email"] == "tester@example.com"
     assert rerun_call["journey_password"] == TEST_PASSWORD
-    assert rerun_call["domain_token"] == TEST_DOMAIN_TOKEN
+    # A client-supplied domain token is ignored: only a server-issued token
+    # stored for the host can verify, and none was issued here.
+    assert rerun_call["domain_token"] is None
 
 
-def test_rerun_of_owned_run_requires_auth(client: TestClient, api_token: str) -> None:
+def test_rerun_of_owned_run_requires_owner(client: TestClient, api_token: str) -> None:
     original = client.post(
         "/api/runs",
         data={"project_name": "Owned", "repo_url": "https://github.com/example/shop"},
         headers=_auth(api_token),
     ).json()
 
-    assert client.post(f"/api/runs/{original['id']}/rerun", json={}).status_code == 401
+    # Not the owner (here: anonymous) looks exactly like a missing run.
+    assert client.post(f"/api/runs/{original['id']}/rerun", json={}).status_code == 404
     rerun = client.post(f"/api/runs/{original['id']}/rerun", json={}, headers=_auth(api_token))
     assert rerun.status_code == 201
     assert rerun.json()["is_guest"] is False
@@ -461,6 +466,29 @@ def test_rerun_reuses_stored_zip(
     assert copied.is_file()
     assert copied.read_bytes() == payload
     assert run_calls[1]["upload_path"] == copied
+
+
+def test_rerun_of_zip_run_with_missing_upload_is_friendly_400(
+    client: TestClient, run_calls: list[dict[str, Any]], tmp_path: Path, db_session: Session
+) -> None:
+    original = client.post(
+        "/api/runs",
+        data={"project_name": "Zip shop"},
+        files={"zip_file": ("shop.zip", _zip_bytes({"a.py": "x = 1\n"}), "application/zip")},
+    ).json()
+    (tmp_path / "artifacts" / original["id"] / "upload.zip").unlink()
+
+    response = client.post(f"/api/runs/{original['id']}/rerun", json={})
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "error": {
+            "code": "bad_request",
+            "message": runs_router.UPLOAD_GONE_MESSAGE,
+        }
+    }
+    assert len(run_calls) == 1
+    assert AuditRunRepository(db_session).list_by_owner("nobody") == []
 
 
 def test_rerun_rejects_partial_journey_credentials(client: TestClient) -> None:

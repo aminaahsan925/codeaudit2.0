@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.models import Base
 from app.repositories.users import UserRepository
 from app.schemas.user import User
+from app.services.auth.users import create_demo_user
 
 
 @pytest.fixture
@@ -122,3 +123,20 @@ def test_update_profile_refreshes_name_and_picture(users: UserRepository) -> Non
 
 def test_update_profile_returns_none_when_missing(users: UserRepository) -> None:
     assert users.update_profile(uuid4(), email="x@example.com", name=None, picture_url=None) is None
+
+
+def test_create_demo_user_makes_a_fresh_account_each_time(
+    users: UserRepository, session: Session
+) -> None:
+    first = create_demo_user(session)
+    second = create_demo_user(session)
+    session.commit()
+
+    assert first.id != second.id
+    assert first.email != second.email
+    for user in (first, second):
+        assert user.is_demo is True
+        assert user.google_sub is None
+        assert user.name == "Demo user"
+        assert user.email == f"demo-{user.id.hex}@demo.launchaudit.local"
+        assert users.get_by_id(user.id) == user

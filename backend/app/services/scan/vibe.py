@@ -19,7 +19,8 @@ from .masking import (
 from .rules import make_finding
 
 FRONTEND_EXTENSIONS = {".js", ".ts", ".jsx", ".tsx"}
-FRONTEND_DIRS = {"src", "components", "pages", "app"}
+# Folders whose JS/TS runs on a server, never in the browser.
+SERVER_DIRS = {"api", "server", "backend", "functions", "scripts"}
 
 SUPABASE_MARKERS = ("supabase-js", "SUPABASE_URL", "@supabase/")
 
@@ -46,16 +47,31 @@ LLM_FETCH_RE = re.compile(
     r"api\.anthropic\.com|api\.groq\.com"
 )
 SK_KEY_RE = re.compile(r"sk-[A-Za-z0-9]{10,}")
+URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 FIREBASE_RULE_FILES = {"firestore.rules", "database.rules.json", "storage.rules"}
 ENV_FILE_NAMES = {".env", ".env.local"}
 
 
 def _is_frontend_file(rel_path: str) -> bool:
+    """True for JS/TS that can ship to the browser.
+
+    Only JS/TS counts: a Python or Go file in an `app/` or `src/` folder is
+    server code. Server folders (API routes, functions, scripts) and tool
+    config files (`*.config.ts`) are excluded.
+    """
     path = Path(rel_path)
-    if path.suffix.lower() in FRONTEND_EXTENSIONS:
-        return True
-    return any(part in FRONTEND_DIRS for part in path.parts)
+    if path.suffix.lower() not in FRONTEND_EXTENSIONS:
+        return False
+    folders = {part.lower() for part in path.parts[:-1]}
+    if folders & SERVER_DIRS:
+        return False
+    return ".config." not in path.name.lower()
+
+
+def _is_plain_url(value: str) -> bool:
+    """A URL with no credentials in it (scheme://host/...), not a secret."""
+    return bool(URL_RE.match(value)) and "@" not in value
 
 
 def _is_api_route_file(rel_path: str) -> bool:
@@ -66,7 +82,7 @@ def _is_api_route_file(rel_path: str) -> bool:
 
 
 def _looks_secret(value: str) -> bool:
-    if len(value) < 12 or is_placeholder(value):
+    if len(value) < 12 or is_placeholder(value) or _is_plain_url(value):
         return False
     if has_known_prefix(value):
         return True
@@ -136,7 +152,7 @@ def scan_vibe_files(files: dict[str, list[str]]) -> list[Finding]:
                         or (len(value) >= 12 and is_secret_name(var_name))
                         or _looks_secret(value)
                     )
-                    if secret_like and not is_placeholder(value):
+                    if secret_like and not is_placeholder(value) and not _is_plain_url(value):
                         findings.append(_finding("SECRET_IN_PUBLIC_VAR", rel_path, lineno, line))
 
             # Rule 6: LLM API key called from the browser. A fetch to an

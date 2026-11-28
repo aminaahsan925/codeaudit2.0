@@ -17,6 +17,7 @@ from app.core.security import (
     verify_session_token,
 )
 from app.db import get_db
+from app.services.auth import SigningKeyResolver, google_jwks_client
 
 bearer_scheme = HTTPBearer(
     auto_error=False,
@@ -44,6 +45,14 @@ def get_http_client() -> Iterator[httpx.Client]:
 HttpClient = Annotated[httpx.Client, Depends(get_http_client)]
 
 
+def get_jwks_client() -> SigningKeyResolver:
+    """Google's signing keys (process-wide, cached). Tests override this."""
+    return google_jwks_client()
+
+
+JwksClient = Annotated[SigningKeyResolver, Depends(get_jwks_client)]
+
+
 def authenticate_optional(
     settings: Settings,
     credentials: HTTPAuthorizationCredentials | None,
@@ -54,7 +63,8 @@ def authenticate_optional(
     A Bearer token is tried first (API clients, tests); otherwise the
     HttpOnly session cookie the browser sends with the request. Returns None
     when no token was presented (guest). A valid session token gives the
-    signed-in user's principal (in every environment). Otherwise the
+    signed-in user's principal (in every environment); its subject is the
+    user id, the owner key stored on audit runs. Otherwise the
     development token stub is tried, which never authenticates anyone in
     production. Raises UnauthorizedError for a presented token that does not
     verify, so a bad token never silently becomes a guest.
@@ -70,7 +80,7 @@ def authenticate_optional(
         claims = verify_session_token(token, session_secret.get_secret_value())
         if claims is not None:
             return Principal(
-                subject=claims.email,
+                subject=str(claims.user_id),
                 user_id=claims.user_id,
                 email=claims.email,
                 name=claims.name,

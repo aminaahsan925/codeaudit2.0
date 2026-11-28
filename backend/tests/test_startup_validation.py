@@ -83,7 +83,7 @@ def test_valid_production_config_starts(settings_factory: SettingsFactory) -> No
         session_secret=TEST_SESSION_SECRET,
         google_client_id="id.apps.googleusercontent.com",
         google_client_secret="test-google-client-secret",  # noqa: S106 - test value
-        google_redirect_uri="https://api.example.com/auth/google/callback",
+        google_redirect_uri="https://app.example.com/api/auth/google/callback",
         **PRODUCTION_URLS,
     )
 

@@ -1,6 +1,8 @@
 """Browser-driven user journey checks against the live app."""
 
 from .models import (
+    JOURNEY_DESCRIPTION,
+    JOURNEY_NAME,
     JourneyCredentials,
     JourneyResult,
     JourneyStep,
@@ -9,6 +11,8 @@ from .models import (
 from .runner import JourneyTargetBlockedError, run_journey
 
 __all__ = [
+    "JOURNEY_DESCRIPTION",
+    "JOURNEY_NAME",
     "JourneyCredentials",
     "JourneyResult",
     "JourneyStep",

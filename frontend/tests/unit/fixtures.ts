@@ -24,6 +24,12 @@ export function makeRun(overrides: Partial<AuditRun> = {}): AuditRun {
     journey_steps: null,
     previous_run_id: null,
     domain_verified: true,
+    heartbeat_at: null,
+    code_checked: true,
+    live_checked: true,
+    journey_ran: false,
+    live_skipped_reason: null,
+    journey_skipped_reason: null,
     ...overrides,
   };
 }
@@ -61,6 +67,9 @@ export function makeReport(overrides: Partial<Report> = {}): Report {
     previous_risk_score: null,
     resolved_findings: [],
     score_change: null,
+    coverage_notes: [],
+    verdict_reason: null,
+    excluded_from_score: 0,
     ...overrides,
   };
 }

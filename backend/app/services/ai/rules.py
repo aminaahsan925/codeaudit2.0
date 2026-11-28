@@ -12,21 +12,65 @@ reads the code. A template has a corrected snippet only where the fix is
 genuinely code; fixes that are process steps (rotate a key, block a path
 in the web server) live in the reason instead, and the scanner's own fix
 guidance already covers the how-to.
+
+The one exception is obvious noise (see `noise_review`): a secret whose
+snippet is clearly a placeholder or test value, a line with an inline
+suppression marker, or a finding from a test, fixture or example file is
+never "confirmed", on any review path (template, model, or fallback).
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from app.schemas.finding import (
     AIVerdict,
     AIVerdictLabel,
     Finding,
+    FindingCategory,
     FindingEngine,
 )
+from app.services.scan.noise import has_noqa_secret_marker, has_skip_marker
+from app.services.scan.paths import is_test_like_path
 
 MAX_SNIPPET = 500
 JOURNEY_RULE_ID = "JOURNEY_STEP_FAILED"
+
+# Words and shapes that mark a value (or the line around it) as a
+# placeholder or test value. Matched against the masked snippet, so the
+# scanner's own "****" mask is deliberately not a marker.
+PLACEHOLDER_VALUE_RE = re.compile(
+    r"test|fake|dummy|example|sample|placeholder|changeme|change[-_]me|"
+    r"x{4,}|\u2022{2,}|<your|\byour[-_]",
+    re.IGNORECASE,
+)
+# The scanner masks a value to its first 4 chars + "****", so "dummy-key"
+# reaches review as "dumm****". These stems right before the mask mark a
+# placeholder whose full word was masked away.
+MASKED_PLACEHOLDER_RE = re.compile(
+    r"(?:dumm|samp|exam|plac|chan|your)\*{4}",
+    re.IGNORECASE,
+)
+
+PLACEHOLDER_REASON = (
+    "The value looks like a placeholder or test value (for example it "
+    "says test, fake, dummy, example or changeme), not a real secret. "
+    "Check it is not used in production."
+)
+MARKER_REASON = (
+    "The line carries an inline marker (gitleaks:allow, noqa or "
+    "launchaudit:ignore) saying this is a deliberate test value. Check "
+    "the marker is still accurate."
+)
+TEST_PATH_KEY_NOTE = (
+    "This is in a test, fixture or example file, so it is most likely a "
+    "fake value used by the tests. Make sure it is not a real key."
+)
+TEST_PATH_REASON = (
+    "This is in a test, fixture, example or vendored file. Check whether "
+    "this code actually ships with the app before fixing it."
+)
 
 
 @dataclass(frozen=True)
@@ -226,13 +270,46 @@ DEFAULT_REVIEW = RuleTemplate(
 )
 
 
+def noise_review(finding: Finding) -> AIVerdict | None:
+    """The verdict for an obvious false positive, or None.
+
+    Secrets that are placeholders or test values, carry a suppression
+    marker, or sit in a test-like path are "likely false positive". Any
+    other finding in a test-like path is "needs review" (it may not ship).
+    Nothing returned here is ever "confirmed".
+    """
+    snippet = (finding.snippet or "")[:MAX_SNIPPET]
+    is_secret = finding.category == FindingCategory.SECRETS
+    reason: str | None = None
+    verdict = AIVerdictLabel.LIKELY_FALSE_POSITIVE
+    if has_skip_marker(snippet) or (is_secret and has_noqa_secret_marker(snippet)):
+        reason = MARKER_REASON
+    elif is_test_like_path(finding.file):
+        if is_secret:
+            reason = TEST_PATH_KEY_NOTE
+        else:
+            reason = TEST_PATH_REASON
+            verdict = AIVerdictLabel.NEEDS_REVIEW
+    elif is_secret and (
+        PLACEHOLDER_VALUE_RE.search(snippet) or MASKED_PLACEHOLDER_RE.search(snippet)
+    ):
+        reason = PLACEHOLDER_REASON
+    if reason is None:
+        return None
+    return AIVerdict(verdict=verdict, reason=reason, quoted_code=snippet)
+
+
 def rule_based_review(finding: Finding) -> tuple[AIVerdict, str | None]:
     """Review one finding from the template table.
 
     Returns the verdict and the corrected snippet (None where the fix is
     a process step, not code). The quoted code is the finding's own
-    snippet, or empty when the finding has no code to quote.
+    snippet, or empty when the finding has no code to quote. Obvious
+    noise (see noise_review) gets that verdict and no snippet instead.
     """
+    noise = noise_review(finding)
+    if noise is not None:
+        return noise, None
     if finding.engine == FindingEngine.JOURNEY:
         template = RULE_REVIEWS[JOURNEY_RULE_ID]
     else:

@@ -8,11 +8,13 @@ Binaries are looked up on PATH first, then in backend/tools/ (release
 binaries downloaded there), then in backend/.venv/bin.
 """
 
+import contextlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,10 +84,145 @@ def find_tool(name: str, tools_dir: Path | None = None) -> str | None:
     return None
 
 
+# One server-owned HOME for all scanner runs. It starts empty and holds
+# only scanner caches (semgrep's downloaded rules). A fresh HOME per call
+# would force semgrep to re-download its rules on every scan (30s or more
+# each, sometimes failing outright); one shared empty dir keeps the cache
+# warm while still hiding the server's real home from scanners.
+_SCANNER_HOME_NAME = "launchaudit-scanner-home"
+
+
+def _scanner_home() -> Path:
+    """The persistent, server-owned HOME scanners run with."""
+    home = Path(tempfile.gettempdir()) / _SCANNER_HOME_NAME
+    home.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        home.chmod(0o700)
+    return home
+
+
+# Proxy vars scanners may need to reach the network (semgrep fetches its
+# rules, osv-scanner queries the OSV API). Passed with any userinfo
+# stripped, so proxy credentials never reach a scanner process.
+_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+_NO_PROXY_VARS = ("NO_PROXY", "no_proxy")
+
+
+def _strip_proxy_auth(url: str) -> str | None:
+    """A proxy URL with its userinfo removed, or None if unparseable.
+
+    An unparseable value is dropped rather than passed through raw: a
+    scanner without a proxy may fail, but a credential must never leak.
+    """
+    from urllib.parse import urlparse, urlunparse
+
+    candidate = url if "://" in url else "http://" + url
+    try:
+        parsed = urlparse(candidate)
+        host = parsed.hostname or ""
+        if not host:
+            return None
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = host + (f":{parsed.port}" if parsed.port else "")
+        return urlunparse((parsed.scheme, netloc, "", "", "", ""))
+    except ValueError:
+        return None
+
+
+def _scanner_env() -> dict[str, str]:
+    """The minimal env scanners run with.
+
+    PATH and HOME (the server-owned scanner dir) plus, when set, the
+    proxy vars with credentials stripped and the no-proxy lists passed
+    through unchanged. Nothing else from the server env leaks through:
+    no API keys, no database URLs, no session secrets.
+    """
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(_scanner_home())}
+    for name in _PROXY_VARS:
+        value = os.environ.get(name)
+        if not value:
+            continue
+        stripped = _strip_proxy_auth(value)
+        if stripped is not None:
+            env[name] = stripped
+    for name in _NO_PROXY_VARS:
+        value = os.environ.get(name)
+        if value:
+            env[name] = value
+    return env
+
+
+# git -c options applied to every git process we start or a scanner starts
+# (gitleaks runs `git log` in the clone, semgrep runs `git ls-files`): no
+# hooks from anywhere, symlinks become plain files, no credential helper,
+# no fsmonitor command. clone_repo passes them as `-c`; scanners cannot
+# take extra git flags, so git_isolated_env() also sets them through
+# GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, which git reads
+# with the same priority as `-c` (above any repo-local config).
+GIT_ISOLATION_CONFIG: tuple[tuple[str, str], ...] = (
+    ("core.hooksPath", os.devnull),
+    ("core.symlinks", "false"),
+    ("core.fsmonitor", "false"),
+    ("credential.helper", ""),
+)
+
+# Fixed git env vars that keep the server's git setup out of every git process.
+_GIT_ISOLATION_VARS: dict[str, str] = {
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ASKPASS": "",
+    "GIT_LFS_SKIP_SMUDGE": "1",
+}
+
+
+def git_isolated_env() -> dict[str, str]:
+    """The scanners' minimal env plus git isolation.
+
+    Used for git clone (code_input) and for every scanner subprocess, since
+    scanners run git inside the cloned tree. GIT_CONFIG_NOSYSTEM and
+    GIT_CONFIG_GLOBAL keep the server's git config (credential helpers, URL
+    rewrites, hooks paths) out; GIT_TERMINAL_PROMPT and an empty
+    GIT_ASKPASS make git fail fast instead of prompting; the
+    GIT_CONFIG_COUNT entries apply GIT_ISOLATION_CONFIG. Windows also needs
+    SYSTEMROOT, or git cannot open a network socket.
+    """
+    env = _scanner_env()
+    env.update(_GIT_ISOLATION_VARS)
+    env["GIT_CONFIG_COUNT"] = str(len(GIT_ISOLATION_CONFIG))
+    for index, (key, value) in enumerate(GIT_ISOLATION_CONFIG):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    if os.name == "nt":
+        system_root = os.environ.get("SYSTEMROOT")
+        if system_root:
+            env["SYSTEMROOT"] = system_root
+    return env
+
+
+def git_isolated_env_names() -> frozenset[str]:
+    """Every variable name git_isolated_env() may add on top of _scanner_env()."""
+    names = set(_GIT_ISOLATION_VARS) | {"GIT_CONFIG_COUNT", "SYSTEMROOT"}
+    for index in range(len(GIT_ISOLATION_CONFIG)):
+        names |= {f"GIT_CONFIG_KEY_{index}", f"GIT_CONFIG_VALUE_{index}"}
+    return frozenset(names)
+
+
 def _run(
     command: list[str], timeout: int, cwd: Path | None = None
 ) -> tuple[int | None, str, str, bool]:
-    """Run a scanner. Returns (returncode, stdout, stderr, timed_out)."""
+    """Run a scanner. Returns (returncode, stdout, stderr, timed_out).
+
+    The scanner gets a minimal env (see _scanner_env): it scans
+    untrusted code, so no server secret may leak into its process.
+    HOME is the server-owned scanner dir (see _scanner_home), so a
+    scanner can neither read the server's real home (git config,
+    credentials) nor write anything there, and its caches stay warm
+    between runs. Scanners run git in the scanned tree, so the env also
+    carries the git isolation of git_isolated_env (same as git clone).
+    """
+    env = git_isolated_env()
     try:
         # The command is a resolved tool binary plus fixed flags; the
         # scanned tree path is one argument, never a shell command
@@ -97,8 +234,9 @@ def _run(
             timeout=timeout,
             cwd=cwd,
             shell=False,
+            env=env,
         )
-        return proc.returncode, proc.stdout, proc.stderr, False
+        return proc.returncode, proc.stdout or "", proc.stderr or "", False
     except subprocess.TimeoutExpired:
         return None, "", "timed out", True
     except OSError as exc:
@@ -303,36 +441,82 @@ def _find_dep_line(manifest_file: Path, pkg_name: str) -> int | None:
     return None
 
 
+# Root-level lockfiles osv-scanner v2 reads with `-L`, mapped to the
+# manifest the user edits (where a direct dependency's line is looked up).
+# A dependency absent from that manifest is transitive and is skipped.
+# package.json is not a lockfile: osv-scanner needs the npm/yarn/pnpm lock.
+OSV_LOCKFILES: dict[str, str] = {
+    "requirements.txt": "requirements.txt",
+    "Pipfile.lock": "Pipfile",
+    "poetry.lock": "pyproject.toml",
+    "package-lock.json": "package.json",
+    "yarn.lock": "package.json",
+    "pnpm-lock.yaml": "package.json",
+}
+# osv-scanner exit codes: 0 no vulnerabilities, 1 vulnerabilities found.
+# Anything else (127 general error, 128 no packages found, ...) means the
+# scan did not produce a result.
+OSV_OK_EXIT_CODES = {0, 1}
+
+
+def _osv_command(binary: str, lockfiles: list[Path]) -> list[str]:
+    """osv-scanner v2 CLI: `scan source --format json -L <lockfile> ...`."""
+    command = [binary, "scan", "source", "--format", "json"]
+    for lockfile in lockfiles:
+        command += ["-L", str(lockfile)]
+    return command
+
+
 def _cve_findings_osv(tree: Path, tools_dir: Path | None) -> tuple[list[Finding], str | None]:
-    """Run osv-scanner on requirements.txt / package.json."""
+    """Run osv-scanner v2 on the root-level lockfiles (see OSV_LOCKFILES).
+
+    Empty, unreadable or unexpected output, or an unexpected exit code, is
+    a skip with a reason (so the pip-audit fallback runs), never a silent
+    "used with no findings".
+    """
     binary = find_tool("osv-scanner", tools_dir)
     if binary is None:
         return [], "osv-scanner is not installed"
-    targets = [str(p) for p in (tree / "requirements.txt", tree / "package.json") if p.is_file()]
-    if not targets:
-        return [], "no requirements.txt or package.json found"
-    code, out, err, timed_out = _run(
-        [binary, "--format", "json", *targets],
-        timeout=CVE_TIMEOUT,
-    )
+    lockfiles = [
+        tree / name
+        for name in OSV_LOCKFILES
+        if (tree / name).is_file() and not (tree / name).is_symlink()
+    ]
+    if not lockfiles:
+        return [], "no supported lockfile found (" + ", ".join(OSV_LOCKFILES) + ")"
+    code, out, err, timed_out = _run(_osv_command(binary, lockfiles), timeout=CVE_TIMEOUT)
     if timed_out:
         return [], "osv-scanner timed out"
     if code is None:
         return [], f"osv-scanner could not run: {err[:200]}"
-    # osv-scanner exits 1 when vulnerabilities are found.
+    if code not in OSV_OK_EXIT_CODES:
+        detail = mask_text(err.strip())[:200]
+        reason = f"osv-scanner failed with exit code {code}"
+        return [], f"{reason}: {detail}" if detail else reason
+    if not out.strip():
+        return [], "osv-scanner returned no output"
     try:
-        data = json.loads(out) if out.strip() else {}
+        data = json.loads(out)
     except ValueError:
         return [], "osv-scanner returned output that could not be read"
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        return [], "osv-scanner returned output in an unexpected format"
+    if code == 1 and not data["results"]:
+        return [], "osv-scanner reported vulnerabilities but returned no results"
     findings: list[Finding] = []
     seen: set[tuple] = set()
-    for result in data.get("results", []):
-        source_path = result.get("source", {}).get("path", "")
+    for result in data["results"]:
+        if not isinstance(result, dict):
+            continue
+        source_path = (result.get("source") or {}).get("path", "")
+        source_name = os.path.basename(source_path)
+        manifest_name = OSV_LOCKFILES.get(source_name, source_name or "requirements.txt")
         try:
-            rel = Path(source_path).relative_to(tree).as_posix()
-        except ValueError:
-            rel = os.path.basename(source_path) or "requirements.txt"
-        for package in result.get("packages", []):
+            source_rel = Path(source_path).resolve().relative_to(tree.resolve())
+            rel = (source_rel.parent / manifest_name).as_posix()
+        except (ValueError, OSError):
+            rel = manifest_name
+        for package in result.get("packages", []) or []:
             pkg = package.get("package", {}) or {}
             pkg_name = pkg.get("name", "")
             pkg_version = str(pkg.get("version", ""))
@@ -342,7 +526,7 @@ def _cve_findings_osv(tree: Path, tools_dir: Path | None) -> tuple[list[Finding]
                 # there is no file:line for the finding and no pin the
                 # user can bump directly. Skip it.
                 continue
-            for vuln in package.get("vulnerabilities", []):
+            for vuln in package.get("vulnerabilities", []) or []:
                 vuln_id = vuln.get("id", "")
                 key = (pkg_name, vuln_id)
                 if key in seen:
@@ -371,7 +555,17 @@ def _cve_findings_pip_audit(tree: Path, tools_dir: Path | None) -> tuple[list[Fi
     if not req_file.is_file():
         return [], "no requirements.txt found"
     code, out, err, timed_out = _run(
-        [binary, "-r", str(req_file), "--format", "json", "--progress-spinner", "off"],
+        [
+            binary,
+            "-r",
+            str(req_file),
+            "--format",
+            "json",
+            "--progress-spinner",
+            "off",
+            "--no-deps",
+            "--disable-pip",
+        ],
         timeout=CVE_TIMEOUT,
     )
     if timed_out:

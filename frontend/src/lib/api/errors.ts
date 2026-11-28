@@ -2,7 +2,11 @@ import { z } from "zod";
 
 import type { components } from "@/types/api";
 
-type BackendErrorCode = components["schemas"]["ErrorCode"];
+/**
+ * Codes the backend sends. `csrf_failed` comes from the CSRF middleware,
+ * which runs outside the OpenAPI schema, so it is listed by hand.
+ */
+type BackendErrorCode = components["schemas"]["ErrorCode"] | "csrf_failed";
 
 /** Codes produced on the client when no backend error body is available. */
 export type ClientErrorCode =
@@ -10,7 +14,9 @@ export type ClientErrorCode =
   | "timeout"
   | "aborted"
   | "http_error"
-  | "invalid_response";
+  | "invalid_response"
+  /** Sign-in succeeded but the browser did not keep the session cookie. */
+  | "cookie_blocked";
 
 export type ApiErrorCode = BackendErrorCode | ClientErrorCode;
 
@@ -58,6 +64,8 @@ const backendCodes: ReadonlySet<string> = new Set<BackendErrorCode>([
   "method_not_allowed",
   "payload_too_large",
   "validation_error",
+  "rate_limited",
+  "csrf_failed",
   "internal_error",
 ]);
 
@@ -77,6 +85,8 @@ function codeForStatus(status: number): ApiErrorCode {
       return "payload_too_large";
     case 422:
       return "validation_error";
+    case 429:
+      return "rate_limited";
     default:
       return status >= 500 ? "internal_error" : "http_error";
   }

@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
-import { apiOrigin, isDevelopment, isProduction } from "./src/lib/env";
+import { isDevelopment, isProduction, serverEnv } from "./src/lib/env";
+
+// Validated here, at build and server start: BACKEND_URL is required in
+// production and defaults to http://localhost:8000 in development and test.
+const { BACKEND_URL } = serverEnv();
 
 /*
   Content Security Policy
@@ -14,24 +18,26 @@ import { apiOrigin, isDevelopment, isProduction } from "./src/lib/env";
     server error stacks in the browser; production never needs it.
   - style-src 'unsafe-inline': Next.js and next/font inject inline <style>
     tags and components set inline style attributes.
-  - connect-src: this origin plus the LaunchAudit API origin from env.ts.
+  - connect-src and img-src: 'self'. The browser reaches the API, its
+    screenshots and PDFs on this origin under /api/*, which the rewrite
+    below proxies to BACKEND_URL. The one remote image source is Google's
+    avatar host, for signed-in users' profile pictures.
+  - No upgrade-insecure-requests: every source is 'self' or https already,
+    and HSTS (production) keeps the page itself on https.
 */
 const contentSecurityPolicy = [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline'${isDevelopment ? " 'unsafe-eval'" : ""}`,
   "style-src 'self' 'unsafe-inline'",
-  // Journey and finding screenshots are served by the API origin.
-  `img-src 'self' data: blob: ${apiOrigin}`,
+  "img-src 'self' data: blob: https://*.googleusercontent.com",
   "font-src 'self'",
-  `connect-src 'self' ${apiOrigin}`,
+  "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
   "frame-ancestors 'none'",
   "manifest-src 'self'",
   "worker-src 'self' blob:",
-  // Skipped when the API itself is plain http (local production smoke tests).
-  ...(isProduction && apiOrigin.startsWith("https:") ? ["upgrade-insecure-requests"] : []),
 ].join("; ");
 
 const securityHeaders = [
@@ -57,6 +63,9 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // The dev-only indicator sits bottom-right so it never covers the sidebar's
+  // API status chip (bottom-left). Production builds never show it.
+  devIndicators: { position: "bottom-right" },
   reactStrictMode: true,
   // Stop `next dev` from writing generated guidance files into the repo.
   agentRules: false,
@@ -73,6 +82,11 @@ const nextConfig: NextConfig = {
         as: "*.css",
       },
     },
+  },
+  async rewrites() {
+    // Same-origin API: the session cookie is first-party, so browsers that
+    // block third-party cookies still keep the user signed in.
+    return [{ source: "/api/:path*", destination: `${BACKEND_URL}/api/:path*` }];
   },
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];

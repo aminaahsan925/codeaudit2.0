@@ -24,6 +24,25 @@ class Verdict(StrEnum):
     DO_NOT_LAUNCH = "do_not_launch"
 
 
+class LiveSkippedReason(StrEnum):
+    """Why the live checks did not run for a run."""
+
+    NO_LIVE_URL = "no_live_url"
+    DOMAIN_NOT_VERIFIED = "domain_not_verified"
+    LIVE_CHECKS_FAILED = "live_checks_failed"
+
+
+class JourneySkippedReason(StrEnum):
+    """Why the user journey did not run for a run."""
+
+    NO_LIVE_URL = "no_live_url"
+    DOMAIN_NOT_VERIFIED = "domain_not_verified"
+    NO_TEST_LOGIN = "no_test_login"
+    JOURNEY_FAILED = "journey_failed"
+    # The shop journey does not apply: the app has no shop sign-up page.
+    NO_SHOP_SIGNUP = "no_shop_signup"
+
+
 class AuditRun(BaseModel):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
@@ -45,6 +64,17 @@ class AuditRun(BaseModel):
     journey_steps: list[dict[str, Any]] | None = None
     previous_run_id: UUID | None = None
     domain_verified: bool = False
+    # Last sign of life from the runner (progress update or heartbeat). A
+    # queued or running run whose heartbeat is too old is failed as stale.
+    heartbeat_at: AwareDatetime | None = None
+    # Coverage: what the finished run actually checked. A reason is set
+    # whenever the matching stage did not run; null when it ran (or for runs
+    # recorded before coverage existed).
+    code_checked: bool = False
+    live_checked: bool = False
+    live_skipped_reason: LiveSkippedReason | None = None
+    journey_ran: bool = False
+    journey_skipped_reason: JourneySkippedReason | None = None
 
     @field_validator("risk_score")
     @classmethod

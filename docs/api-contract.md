@@ -1,18 +1,58 @@
 # API contract
 
-Base URL (local): `http://localhost:8000`. All endpoints live under `/api`.
-OpenAPI schema: `GET /api/openapi.json` (interactive docs at `/api/docs` outside production).
-Frontend types are generated from the OpenAPI schema with `pnpm gen:api`; this
-document describes intent, the OpenAPI schema is the machine-readable truth.
+All endpoints live under `/api`. The browser calls them on the frontend's
+own origin: `frontend/next.config.ts` rewrites `/api/:path*` to
+`${BACKEND_URL}/api/:path*`, so cookies are first-party and the browser
+never needs the backend's address. Direct backend URL (local):
+`http://localhost:8000`.
+
+OpenAPI schema: `GET /api/openapi.json`, interactive docs at `/api/docs`
+(both disabled in production). Frontend types are generated from
+`backend/openapi.json` with `pnpm gen:api`; this document describes intent,
+the OpenAPI schema is the machine-readable truth.
 
 ## Conventions
 
 - JSON only, `snake_case` fields, timestamps in ISO 8601 UTC (`2026-11-23T18:00:00Z`).
 - IDs are UUID v4 strings.
 - Request bodies larger than `MAX_REQUEST_BYTES` (default 10 MB) are rejected with `413`.
-- Authenticated endpoints accept a session token as an `Authorization: Bearer`
-  header or as the HttpOnly `launchaudit_session` cookie the browser sends
-  with every call (`credentials: include`).
+
+### Authentication and cookies
+
+A request is authenticated by an `Authorization: Bearer <session token>`
+header (API clients, tests) or, in the browser, by the session cookie.
+The header wins when both are present. A presented token that does not
+verify is `401`, never silently treated as a guest.
+
+| Cookie | Attributes | Purpose |
+|---|---|---|
+| `launchaudit_session` | HttpOnly, SameSite=Lax, Path=/, host-only (no Domain), Secure in production, 30 days | Session token. Never in a URL, body or JS storage. |
+| `launchaudit_csrf` | readable (not HttpOnly), SameSite=Lax, Path=/, host-only, Secure in production, 30 days | CSRF double-submit token. |
+| `launchaudit_oauth` | HttpOnly, SameSite=Lax, Path=/api/auth/google, Secure in production, 10 minutes | Signed Google sign-in flow (state, PKCE verifier, nonce). Single use. |
+
+### CSRF
+
+Applies to `POST`, `PUT`, `PATCH` and `DELETE` requests.
+
+1. Every such request: if an `Origin` header is sent, it must be a
+   `CORS_ORIGINS` entry, `FRONTEND_URL`, or the API's own origin. This
+   also blocks cross-site sign-in (login CSRF) for guests.
+2. Requests that carry the `launchaudit_session` cookie must also send an
+   `X-CSRF-Token` header equal to the `launchaudit_csrf` cookie. Requests
+   without the cookie (guests, Bearer clients) skip this check.
+
+Otherwise: `403` with code `csrf_failed`. Get the token from the cookie,
+or from `GET /api/auth/csrf`.
+
+### Access to runs
+
+- A run with an owner (created while signed in) is visible only to that
+  owner. Anyone else, signed in or not, gets `404 not_found`, the same as
+  a missing run, on the run, its report, PDF, artifacts and rerun.
+- A guest run (no owner) is readable by its id.
+- A run's `share_token` opens the shared report
+  (`/api/reports/shared/{token}`), and the PDF and artifacts with
+  `?token=<share_token>`.
 
 ### Error format
 
@@ -24,17 +64,19 @@ Every non-2xx response has this shape. No stack traces or internal details are e
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `bad_request` | Malformed request |
+| 400 | `bad_request` | Malformed request, or a rule in the message (e.g. zip upload gone) |
 | 401 | `unauthorized` | Missing or invalid session token |
 | 403 | `forbidden` | Authenticated but not allowed |
-| 404 | `not_found` | Unknown route or resource |
+| 403 | `csrf_failed` | Cookie request without a matching `X-CSRF-Token`, or an untrusted `Origin` |
+| 404 | `not_found` | Unknown route or resource, or a run the caller does not own |
+| 404 | `artifact_missing` | Screenshot was recorded but is no longer stored |
 | 405 | `method_not_allowed` | Wrong HTTP method |
 | 413 | `payload_too_large` | Body over the size limit |
 | 422 | `validation_error` | Body/query failed validation |
-| 429 | `rate_limited` | Too many audit runs in the last hour |
+| 429 | `rate_limited` | Hourly limit reached: audit runs (per user, or per client IP for guests; demo users count against both), demo sign-ins per client IP (`DEMO_LOGIN_RATE_LIMIT_PER_HOUR`, default 5), domain token requests and checks per caller (`DOMAIN_TOKEN_RATE_LIMIT_PER_HOUR`, `DOMAIN_CHECK_RATE_LIMIT_PER_HOUR`, default 30 each) |
 | 500 | `internal_error` | Unexpected server error (logged server-side) |
 
-## Endpoints (foundation)
+## Health
 
 ### `GET /api/health`
 
@@ -44,77 +86,110 @@ Public liveness check. Does not touch the database.
 { "status": "ok", "version": "0.1.0" }
 ```
 
-### `GET /api/auth/me`
+## Auth
 
-Returns the signed-in user; see the auth endpoints below.
-
-## Endpoints (auth)
-
-Sign-in is optional: guests can run audits without a token. When Google is
-configured, users sign in with Google; otherwise the backend offers a
-clearly-labelled demo sign-in. See `google-signin-setup.md` for the Google
-Cloud setup steps.
+Sign-in is optional: guests can run audits. See `google-signin-setup.md`
+for the Google Cloud setup.
 
 ### `GET /api/auth/providers`
 
-Public. Reports which sign-in options are available:
+Public. Which sign-in options work in this deployment:
 
 ```json
 { "google": true, "demo": false }
 ```
 
-`google` is true when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are
-both set; `demo` is true when they are not.
+`google`: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `SESSION_SECRET`
+are set. `demo`: `SESSION_SECRET` is set, and either the environment is
+not production or `DEMO_LOGIN_ENABLED=true`.
+
+### `GET /api/auth/csrf`
+
+Returns `{ "csrf_token": "..." }` and (re)sets the `launchaudit_csrf`
+cookie. An existing well-formed token is kept, so tabs never invalidate
+each other.
 
 ### `GET /api/auth/google/login`
 
-Redirects (302) to Google's OAuth2 authorization endpoint with
-`response_type=code`, `scope=openid email profile`, and a signed `state`
-token (10-minute expiry). Returns `404` when Google is not configured or
-sessions cannot be issued (`SESSION_SECRET` unset or shorter than 32
-characters).
+`302` to Google (`response_type=code`, `scope=openid email profile`,
+`prompt=select_account`, `state`, `nonce`, PKCE `S256` challenge) and sets
+the `launchaudit_oauth` cookie. `404` when Google sign-in is not available.
 
 ### `GET /api/auth/google/callback`
 
-Google redirects back here with `code` and `state`. Validates the state,
-exchanges the code at Google's token endpoint, verifies the ID token
-locally against Google's signing keys (RS256 signature, audience, issuer,
-expiry, verified email), upserts the user by `google_sub`, issues a session
-token (30-day expiry) as an HttpOnly cookie, and redirects (302) to
-`{FRONTEND_URL}/auth/callback`. The token never appears in the URL. Returns
-`400` with a generic message on any failure; no Google error detail is
-exposed.
+Google sends the browser here with `code` and `state`. The backend checks
+the flow cookie against `state`, swaps the code (with the PKCE verifier),
+verifies the ID token locally (signature, audience, issuer, expiry, nonce,
+verified email) and upserts the user. The flow cookie is deleted either way.
+
+- Success: sets the session and a fresh CSRF cookie, `302` to
+  `{FRONTEND_URL}/auth/callback`. No token in the URL.
+- Failure: `302` to `{FRONTEND_URL}/sign-in?error=<code>`, where code is
+  `google_failed`, `state_mismatch` or `email_unverified`. Never a raw
+  JSON error page.
+
+Redirect URI: `GOOGLE_REDIRECT_URI`, or `FRONTEND_URL` +
+`/api/auth/google/callback` when unset.
 
 ### `POST /api/auth/demo-login`
 
-Only available while Google is NOT configured (otherwise `404`). Creates or
-reuses the local demo user (`demo@launchaudit.local`, "Demo User") and
-returns it:
+Creates a brand-new demo user each time (so demo visitors never share
+runs), sets the session and CSRF cookies, and returns:
 
 ```json
-{ "demo": true, "user": { "...": "..." } }
+{ "demo": true, "user": { "id": "...", "email": "demo-<hex>@...", "name": "...", "picture_url": null, "demo": true } }
 ```
 
-The session token is set as an HttpOnly cookie on the response, never in
-the body. The response and every UI surface label this as demo; it is never
-presented as Google sign-in.
+The token is never in the body. `404` in production unless
+`DEMO_LOGIN_ENABLED=true`, and in every environment when `SESSION_SECRET`
+is unset.
 
 ### `POST /api/auth/logout`
 
-Expires the session cookie. The token itself is stateless, so there is
-nothing else to clear server-side. Returns `{ "signed_out": true }`.
+Expires the session and CSRF cookies. Returns `{ "signed_out": true }`.
+Needs `X-CSRF-Token` when called with the session cookie.
 
 ### `GET /api/auth/me`
 
-Returns the signed-in user, or `401 unauthorized` when anonymous:
+The signed-in user, or `401`:
 
 ```json
-{ "subject": "amina@example.com", "email": "amina@example.com", "name": "Amina", "picture_url": null, "demo": false }
+{ "subject": "<user-id>", "email": "amina@example.com", "name": "Amina", "picture_url": null, "demo": false }
 ```
 
-`subject` is the owner's key: the user's email for a session token, `dev`
-for the dev token stub (development and test only; never accepted in
-production).
+`subject` is the user id, the owner key of their runs (`dev` for the
+development token stub, never accepted in production).
+
+## Domain verification
+
+Live checks and the journey run only for a verified host. The server
+issues the token; a client-supplied token is never accepted. Tokens are
+scoped to (host, owner); guests share one token per host. An unverified
+token expires after 7 days.
+
+### `POST /api/domains/verification`
+
+Body: `{ "url": "https://app.example.com" }` (only the host is used).
+Returns the caller's token, created or reused while still valid:
+
+```json
+{ "host": "app.example.com", "token": "launchaudit-verify-...", "file_url": "https://app.example.com/.well-known/launchaudit-verification.txt", "expires_at": "...", "verified": false }
+```
+
+Serve the token as a line of the file at `file_url`. HTTPS only, no
+redirects followed; the meta-tag method is gone.
+
+### `POST /api/domains/verification/check`
+
+Same body. Fetches `file_url` now (through the SSRF-safe client) and
+records the result:
+
+```json
+{ "host": "app.example.com", "file_url": "...", "verified": true, "verified_at": "..." }
+```
+
+Optional: every run re-fetches the file itself, so removing it unverifies
+the host.
 
 ## Domain schemas
 
@@ -129,7 +204,7 @@ One problem found by any engine, with the evidence that proves it.
 | `engine` | enum | `native`, `semgrep`, `gitleaks`, `osv`, `vibe`, `live`, `journey`, `ai` |
 | `category` | enum | `secrets`, `injection`, `auth`, `access_control`, `config`, `dependency`, `ssrf`, `xss`, `data_exposure`, `other` |
 | `severity` | enum | `critical`, `high`, `medium`, `low` |
-| `confidence` | enum | `high`, `medium`, `low` |
+| `confidence` | enum | `high`, `medium`, `low`. Findings from test-like paths are `low` and carry a note in `evidence.notes` |
 | `cwe` | string \| null | e.g. `CWE-78` |
 | `title` | string | One-line human summary |
 | `file` | string \| null | Repo-relative path (null for live-only findings) |
@@ -164,72 +239,98 @@ One problem found by any engine, with the evidence that proves it.
 | `id` | uuid | |
 | `project_name` | string | |
 | `repo_url` | string \| null | GitHub URL, or null for zip uploads |
-| `live_url` | string \| null | Only scanned after domain ownership is verified |
+| `live_url` | string \| null | Only checked after domain ownership is verified |
 | `status` | enum | `queued`, `running`, `succeeded`, `failed`, `cancelled` |
 | `progress` | int | 0-100 |
 | `verdict` | enum \| null | `launch`, `fix_first`, `do_not_launch` (null until finished) |
 | `risk_score` | number \| null | 0.0-10.0, one decimal |
 | `started_at` | datetime \| null | |
 | `finished_at` | datetime \| null | |
-| `error` | string \| null | Safe, user-facing message when `status = failed` |
-| `share_token` | string \| null | Unguessable token for the public share link |
-| `is_guest` | boolean | True when the run was created without a session token |
+| `error` | string \| null | Safe, user-facing message when `status = failed` (including timeouts and stale runs) |
+| `share_token` | string \| null | Unguessable share-link token. Null in shared reports |
+| `is_guest` | boolean | True when the run was created without a session |
 | `journey_steps` | object[] \| null | Stored journey steps (`name`, `status`, `screenshot`, `error`) |
 | `previous_run_id` | uuid \| null | The run this one reran, if any |
-| `domain_verified` | boolean | Whether the live URL's domain was verified for this run |
+| `domain_verified` | boolean | Whether the live URL's host was verified for this run |
+| `heartbeat_at` | datetime \| null | Last sign of life from the runner |
+| `code_checked` | boolean | The code scan ran |
+| `live_checked` | boolean | The live checks ran |
+| `live_skipped_reason` | enum \| null | `no_live_url`, `domain_not_verified`, `live_checks_failed` |
+| `journey_ran` | boolean | The user journey ran |
+| `journey_skipped_reason` | enum \| null | `no_live_url`, `domain_not_verified`, `no_test_login`, `journey_failed`, `no_shop_signup` |
 
-## Endpoints (audit runs and reports)
+A queued or running run is failed with a reason when its heartbeat is
+older than `RUN_STALE_AFTER_SECONDS` or it has run longer than
+`RUN_TIMEOUT_SECONDS`. On startup, runs left active by a previous process
+are failed.
+
+### ReportResponse
+
+| Field | Type | Notes |
+|---|---|---|
+| `run` | AuditRun | |
+| `findings` | Finding[] | Fix-first order |
+| `counts` | object | Count per severity |
+| `journey_steps` | object[] | `name`, `status`, `screenshot_url`, `error` |
+| `previous_risk_score` | number \| null | Reruns only |
+| `resolved_findings` | Finding[] | Reruns only |
+| `score_change` | number \| null | Reruns only |
+| `coverage_notes` | string[] | What was not checked, e.g. "Live site not checked: domain not verified". Empty when everything asked for was checked |
+| `verdict_reason` | string \| null | Why the verdict is stricter than the score, e.g. a live URL was given but not checked (verdict capped at `fix_first`) |
+| `excluded_from_score` | int | Findings shown but not counted (tests, fixtures, examples, vendored code) |
+
+## Audit runs and reports
 
 ### `POST /api/runs`
 
-Multipart form. Creates an audit run and starts the pipeline in the
-background. Guest runs need no token; a valid session token marks the run
-owned (the user's email for a session token, `dev` for the dev token stub)
-so it appears in history. Rate-limited per token or client IP
-(`audit_rate_limit_per_hour`, default 10).
+Multipart form. Creates a run and starts the pipeline in the background.
+Guests need no session; a signed-in caller owns the run. Rate-limited
+(`AUDIT_RATE_LIMIT_PER_HOUR`, default 10) per user id, or per client IP for
+guests (read from `X-Forwarded-For` using `TRUSTED_PROXY_HOPS`).
 
 Form fields: `project_name` (required), `repo_url` (https github.com URL),
-`live_url`, `zip_file` (a `.zip` upload), `journey_email`,
-`journey_password`, `domain_token`. At least one of `repo_url` or `zip_file`
-is required. Journey credentials are held in memory for the run only and are
-never stored. Returns `201` with the `AuditRun` (`status = queued`).
-
-### `GET /api/runs/{run_id}`
-
-Public by id. Returns the `AuditRun` with current `status` and `progress`.
+`live_url`, `zip_file` (a `.zip`), `journey_email`, `journey_password`.
+One of `repo_url` or `zip_file` is required; journey credentials come as a
+pair or not at all (`400`). Journey credentials are held in memory for the
+run only, never stored. There is no `domain_token` field: the run uses the
+server-issued token stored for the live URL's host and owner. Returns
+`201` with the `AuditRun` (`status = queued`).
 
 ### `GET /api/runs`
 
-Authenticated. Lists runs owned by the caller, newest first.
+Authenticated (`401` otherwise). Runs owned by the caller, newest first.
+
+### `GET /api/runs/{run_id}`
+
+The `AuditRun` with current `status` and `progress`. Owner only for owned
+runs, by id for guest runs (see Access to runs).
 
 ### `POST /api/runs/{run_id}/rerun`
 
-Creates a new run from a previous run's inputs (project name, repo URL, live
-URL; zip reruns reuse the stored upload). Accepts fresh journey credentials
-and a fresh domain token in the body. The new run records `previous_run_id`.
-Authenticated when the original run was owned, else public by id. Returns
-`201` with the new `AuditRun`.
+Optional JSON body: `{ "journey_email": "...", "journey_password": "..." }`.
+Creates a new run from the original's project name, repo URL and live URL
+(zip reruns reuse the stored upload; `400` if it is gone). No
+`domain_token`. The rerun keeps the original's owner and records
+`previous_run_id`. Same access as the run; rate-limited. Returns `201`.
 
 ### `GET /api/runs/{run_id}/artifacts/{name}`
 
-Serves a stored journey screenshot PNG (`step-01-signup.png` ..
-`step-04-checkout.png`). `name` must be a plain filename; path traversal
-is rejected with `404`. Only screenshots are served: the stored upload
-zip is never downloadable over HTTP (reruns reuse it server-side).
+A stored journey screenshot PNG (`step-01-signup.png` ..
+`step-04-checkout.png`). Owner, guest run by id, or `?token=<share_token>`.
+Any other name, or no access: `404 not_found`. A screenshot that is no
+longer stored: `404 artifact_missing`. The upload zip is never served.
 
 ### `GET /api/runs/{run_id}/report`
 
-Public by id (run ids are unguessable UUIDs). Returns the full
-`ReportResponse`: the run, fix-first findings, severity counts, journey
-steps, and for reruns the previous risk score, resolved findings, and score
-change.
+The full `ReportResponse`. Same access as the run.
 
 ### `GET /api/reports/shared/{token}`
 
-Public. Returns the `ReportResponse` for the run with that share token.
-`404` for an unknown token.
+Public. The `ReportResponse` for the run with that share token, with
+`run.share_token` set to null. `404` for an unknown token.
 
 ### `GET /api/runs/{run_id}/report.pdf`
 
-Returns the Launch Report as a PDF download. Requires a valid session token
-or a matching `?token=<share_token>` query parameter (`401` otherwise).
+The report as a PDF download. Allowed for the owner or with
+`?token=<share_token>`. A non-owner of an owned run gets `404`; a guest
+run without a matching share token gets `401`.

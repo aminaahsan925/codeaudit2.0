@@ -11,12 +11,15 @@ from app.core.config import (
     Settings,
     SettingsError,
     get_settings,
+    validate_startup_config,
 )
+from app.core.config import main as config_main
 
 DB_SECRET = "dbpass-s3cr3t-value"  # noqa: S105
 TOKEN_SECRET = "api-token-s3cr3t-value-0123456789abcdef"  # noqa: S105
 SHORT_TOKEN_SECRET = "short-s3cr3t-token"  # noqa: S105
 VALID_DB_URL = f"postgresql+psycopg://app:{DB_SECRET}@db.internal:5432/launchaudit"
+SESSION_SECRET = "session-s3cr3t-value-0123456789abcdef"  # noqa: S105
 
 MakeClient = Callable[..., TestClient]
 SettingsFactory = Callable[..., Settings]
@@ -48,6 +51,8 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
         "GOOGLE_REDIRECT_URI",
         "SESSION_SECRET",
         "FRONTEND_URL",
+        "ARTIFACTS_DIR",
+        "DEMO_LOGIN_ENABLED",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ENVIRONMENT", "test")
@@ -183,6 +188,8 @@ def test_environment_and_log_level_are_normalised(clean_env: pytest.MonkeyPatch)
     clean_env.setenv("DATABASE_URL", VALID_DB_URL)
     clean_env.setenv("ENVIRONMENT", " Production ")
     clean_env.setenv("CORS_ORIGINS", "https://app.example.com")
+    clean_env.setenv("FRONTEND_URL", "https://app.example.com")
+    clean_env.setenv("SESSION_SECRET", SESSION_SECRET)
     clean_env.setenv("LOG_LEVEL", "debug")
 
     settings = get_settings()
@@ -290,7 +297,7 @@ def test_missing_environment_fails_fast_naming_the_variable(
         get_settings()
 
     message = str(excinfo.value)
-    assert "ENVIRONMENT is required but not set" in message
+    assert "ENVIRONMENT (missing; one of development, test, production)" in message
     assert DB_SECRET not in message
 
 
@@ -315,7 +322,7 @@ def test_short_api_token_is_rejected_at_settings_load(clean_env: pytest.MonkeyPa
         get_settings()
 
     message = str(excinfo.value)
-    assert f"API_AUTH_TOKEN must be at least {MIN_API_AUTH_TOKEN_LENGTH} characters" in message
+    assert f"API_AUTH_TOKEN (must be at least {MIN_API_AUTH_TOKEN_LENGTH} characters" in message
     assert SHORT_TOKEN_SECRET not in message
     assert DB_SECRET not in message
 
@@ -338,7 +345,7 @@ def test_api_token_in_production_is_rejected(clean_env: pytest.MonkeyPatch) -> N
         get_settings()
 
     message = str(excinfo.value)
-    assert "API_AUTH_TOKEN must not be set in production" in message
+    assert "API_AUTH_TOKEN (must be unset in production" in message
     assert TOKEN_SECRET not in message
     assert DB_SECRET not in message
 
@@ -347,6 +354,8 @@ def test_blank_api_token_is_allowed_in_production(clean_env: pytest.MonkeyPatch)
     clean_env.setenv("DATABASE_URL", VALID_DB_URL)
     clean_env.setenv("ENVIRONMENT", "production")
     clean_env.setenv("CORS_ORIGINS", "https://app.example.com")
+    clean_env.setenv("FRONTEND_URL", "https://app.example.com")
+    clean_env.setenv("SESSION_SECRET", SESSION_SECRET)
     clean_env.setenv("API_AUTH_TOKEN", "  ")
 
     settings = get_settings()
@@ -499,13 +508,12 @@ def test_google_settings_default_to_unconfigured(settings_factory: SettingsFacto
     assert settings.sessions_available is False
 
 
-def test_google_configured_only_when_all_three_values_set(
+def test_google_configured_needs_client_id_and_secret_only(
     settings_factory: SettingsFactory,
 ) -> None:
     base = {
         "google_client_id": "client-id.apps.googleusercontent.com",
         "google_client_secret": "google-client-secret-value",
-        "google_redirect_uri": "http://localhost:8000/auth/google/callback",
     }
     assert settings_factory(**base).google_configured is True
     for missing in base:
@@ -541,3 +549,398 @@ def test_frontend_url_must_be_absolute_http_url(settings_factory: SettingsFactor
 
     settings = settings_factory(frontend_url="https://app.example.com/")
     assert settings.frontend_url == "https://app.example.com"
+
+
+# ------------------------------------------------------------ production startup
+
+GOOGLE_SECRET = "google-client-s3cr3t-value-0123456789"  # noqa: S105
+PRODUCTION_ENV = {
+    "ENVIRONMENT": "production",
+    "DATABASE_URL": VALID_DB_URL,
+    "SESSION_SECRET": SESSION_SECRET,
+    "FRONTEND_URL": "https://app.example.com",
+    "CORS_ORIGINS": "https://app.example.com,https://preview.example.com",
+}
+SECRET_VALUES = (DB_SECRET, SESSION_SECRET, TOKEN_SECRET, GOOGLE_SECRET, SHORT_TOKEN_SECRET)
+
+
+@pytest.fixture
+def production_env(clean_env: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for name, value in PRODUCTION_ENV.items():
+        clean_env.setenv(name, value)
+    return clean_env
+
+
+def _startup_error(env: pytest.MonkeyPatch, changes: dict[str, str | None]) -> SettingsError:
+    for name, value in changes.items():
+        if value is None:
+            env.delenv(name, raising=False)
+        else:
+            env.setenv(name, value)
+    with pytest.raises(SettingsError) as excinfo:
+        get_settings()
+    return excinfo.value
+
+
+def _assert_no_secret_values(message: str) -> None:
+    for value in SECRET_VALUES:
+        assert value not in message
+    assert "db.internal" not in message
+
+
+def test_valid_production_env_loads(production_env: pytest.MonkeyPatch) -> None:
+    settings = get_settings()
+
+    assert settings.is_production
+    validate_startup_config(settings)
+
+
+def test_valid_production_env_with_google_and_derived_redirect_loads(
+    production_env: pytest.MonkeyPatch,
+) -> None:
+    production_env.setenv("GOOGLE_CLIENT_ID", "id.apps.googleusercontent.com")
+    production_env.setenv("GOOGLE_CLIENT_SECRET", GOOGLE_SECRET)
+    production_env.setenv("DEMO_LOGIN_ENABLED", "true")
+
+    settings = get_settings()
+
+    assert settings.google_configured
+    assert settings.google_redirect_uri is None
+
+
+@pytest.mark.parametrize(
+    ("changes", "name", "reason"),
+    [
+        ({"DATABASE_URL": None}, "DATABASE_URL", "missing; must start with postgresql+psycopg://"),
+        (
+            {"DATABASE_URL": "sqlite:///./data/launchaudit.db"},
+            "DATABASE_URL",
+            "must start with postgresql+psycopg://",
+        ),
+        (
+            {"DATABASE_URL": f"postgres://app:{DB_SECRET}@db.internal/launchaudit"},
+            "DATABASE_URL",
+            "must start with postgresql+psycopg://",
+        ),
+        ({"SESSION_SECRET": None}, "SESSION_SECRET", "missing; at least 32 characters"),
+        ({"SESSION_SECRET": "   "}, "SESSION_SECRET", "missing; at least 32 characters"),
+        (
+            {"SESSION_SECRET": SHORT_TOKEN_SECRET},
+            "SESSION_SECRET",
+            "too short; at least 32 characters",
+        ),
+        ({"FRONTEND_URL": None}, "FRONTEND_URL", "missing; must be an https:// origin"),
+        ({"FRONTEND_URL": "http://app.example.com"}, "FRONTEND_URL", "must be an https:// origin"),
+        (
+            {"FRONTEND_URL": "https://app.example.com/app"},
+            "FRONTEND_URL",
+            "must be an https:// origin with no path",
+        ),
+        ({"FRONTEND_URL": "app.example.com"}, "FRONTEND_URL", "must be an https:// origin"),
+        ({"CORS_ORIGINS": None}, "CORS_ORIGINS", "missing; list the https:// frontend origin"),
+        (
+            {"CORS_ORIGINS": "https://app.example.com,*"},
+            "CORS_ORIGINS",
+            "must not contain '*'",
+        ),
+        (
+            {"CORS_ORIGINS": "https://app.example.com,http://other.example.com"},
+            "CORS_ORIGINS",
+            "must list https:// origins only",
+        ),
+        (
+            {"CORS_ORIGINS": "https://app.example.com/"},
+            "CORS_ORIGINS",
+            "with no path or trailing slash",
+        ),
+        (
+            {"CORS_ORIGINS": "https://other.example.com"},
+            "CORS_ORIGINS",
+            "must include FRONTEND_URL",
+        ),
+        (
+            {"CORS_ORIGINS": "[not json"},
+            "CORS_ORIGINS",
+            "must be a comma-separated list or a JSON array",
+        ),
+        ({"API_AUTH_TOKEN": TOKEN_SECRET}, "API_AUTH_TOKEN", "must be unset in production"),
+        (
+            {"GOOGLE_CLIENT_ID": "id.apps.googleusercontent.com"},
+            "GOOGLE_CLIENT_SECRET",
+            "missing; Google sign-in needs both",
+        ),
+        ({"GOOGLE_CLIENT_SECRET": GOOGLE_SECRET}, "GOOGLE_CLIENT_ID", "missing"),
+        (
+            {
+                "GOOGLE_CLIENT_ID": "id.apps.googleusercontent.com",
+                "GOOGLE_CLIENT_SECRET": GOOGLE_SECRET,
+                "GOOGLE_REDIRECT_URI": "http://api.example.com/api/auth/google/callback",
+            },
+            "GOOGLE_REDIRECT_URI",
+            "must be an https:// URL",
+        ),
+    ],
+)
+def test_each_invalid_production_variable_is_named(
+    production_env: pytest.MonkeyPatch,
+    changes: dict[str, str | None],
+    name: str,
+    reason: str,
+) -> None:
+    error = _startup_error(production_env, changes)
+    message = str(error)
+
+    assert message.startswith(
+        "LaunchAudit cannot start in production. Fix these environment variables:"
+    )
+    assert f"  - {name} (" in message
+    assert reason in message
+    assert list(error.problems) == [name]
+    _assert_no_secret_values(message)
+    assert error.__cause__ is None
+
+
+def test_google_secret_without_id_names_the_id_but_never_the_secret(
+    production_env: pytest.MonkeyPatch,
+) -> None:
+    error = _startup_error(production_env, {"GOOGLE_CLIENT_SECRET": GOOGLE_SECRET})
+
+    assert "GOOGLE_CLIENT_ID (missing" in str(error)
+    assert GOOGLE_SECRET not in str(error)
+    assert GOOGLE_SECRET not in repr(error)
+
+
+def test_every_production_problem_is_listed_in_one_block(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("ENVIRONMENT", "production")
+    clean_env.setenv("SESSION_SECRET", SHORT_TOKEN_SECRET)
+    clean_env.setenv("FRONTEND_URL", "http://app.example.com")
+    clean_env.setenv("CORS_ORIGINS", "*")
+    clean_env.setenv("API_AUTH_TOKEN", TOKEN_SECRET)
+    clean_env.setenv("GOOGLE_CLIENT_SECRET", GOOGLE_SECRET)
+    clean_env.setenv("MAX_REQUEST_BYTES", "not-a-number-xyz")
+
+    error = _startup_error(clean_env, {})
+    message = str(error)
+    lines = message.splitlines()
+
+    assert lines[0] == "LaunchAudit cannot start in production. Fix these environment variables:"
+    names = [line.split(" (", 1)[0].removeprefix("  - ") for line in lines[1:-1]]
+    assert names == [
+        "DATABASE_URL",
+        "SESSION_SECRET",
+        "FRONTEND_URL",
+        "CORS_ORIGINS",
+        "API_AUTH_TOKEN",
+        "GOOGLE_CLIENT_ID",
+        "MAX_REQUEST_BYTES",
+    ]
+    assert lines[-1] == "Values are never shown."
+    _assert_no_secret_values(message)
+    assert "not-a-number-xyz" not in message
+
+
+def test_production_error_matches_the_documented_shape(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("ENVIRONMENT", "production")
+    clean_env.setenv("DATABASE_URL", "sqlite:///./data/launchaudit.db")
+    clean_env.setenv("FRONTEND_URL", "http://app.example.com")
+    clean_env.setenv("CORS_ORIGINS", "https://app.example.com")
+
+    assert str(_startup_error(clean_env, {})) == "\n".join(
+        [
+            "LaunchAudit cannot start in production. Fix these environment variables:",
+            "  - DATABASE_URL (must start with postgresql+psycopg://)",
+            "  - SESSION_SECRET (missing; at least 32 characters)",
+            "  - FRONTEND_URL (must be an https:// origin with no path, "
+            "e.g. https://app.example.com)",
+            "Values are never shown.",
+        ]
+    )
+
+
+def test_non_production_errors_use_the_same_block(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("ENVIRONMENT", "development")
+    clean_env.setenv("SESSION_SECRET", SHORT_TOKEN_SECRET)
+
+    message = str(_startup_error(clean_env, {}))
+
+    assert message.startswith("LaunchAudit cannot start. Fix these environment variables:")
+    assert "  - DATABASE_URL (missing)" in message
+    assert "  - SESSION_SECRET (must be at least 32 characters long)" in message
+    assert SHORT_TOKEN_SECRET not in message
+
+
+def test_non_production_does_not_apply_production_rules(clean_env: pytest.MonkeyPatch) -> None:
+    clean_env.setenv("ENVIRONMENT", "development")
+    clean_env.setenv("DATABASE_URL", "sqlite:///./data/launchaudit.db")
+    clean_env.setenv("GOOGLE_CLIENT_ID", "id.apps.googleusercontent.com")
+
+    settings = get_settings()
+
+    assert settings.google_configured is False
+    validate_startup_config(settings)
+
+
+PRODUCTION_VALUES = {
+    "environment": "production",
+    "session_secret": SESSION_SECRET,
+    "frontend_url": "https://app.example.com",
+    "cors_origins": ["https://app.example.com"],
+}
+
+
+def test_startup_validation_of_injected_settings_lists_everything(
+    settings_factory: SettingsFactory,
+) -> None:
+    settings = settings_factory(
+        environment="production",
+        session_secret=None,
+        google_client_id="id.apps.googleusercontent.com",
+    )
+
+    with pytest.raises(SettingsError) as excinfo:
+        validate_startup_config(settings)
+
+    assert list(excinfo.value.problems) == [
+        "SESSION_SECRET",
+        "FRONTEND_URL",
+        "CORS_ORIGINS",
+        "GOOGLE_CLIENT_SECRET",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("google", "valid"),
+    [
+        ({}, True),
+        ({"google_client_id": "id", "google_client_secret": GOOGLE_SECRET}, True),
+        (
+            {
+                "google_client_id": "id",
+                "google_client_secret": GOOGLE_SECRET,
+                "google_redirect_uri": "https://app.example.com/api/auth/google/callback",
+            },
+            True,
+        ),
+        ({"google_client_id": "id"}, False),
+        ({"google_client_secret": GOOGLE_SECRET}, False),
+        ({"google_redirect_uri": "https://api.example.com/api/auth/google/callback"}, False),
+    ],
+)
+def test_google_settings_are_all_or_nothing_in_production(
+    settings_factory: SettingsFactory, google: dict[str, str], valid: bool
+) -> None:
+    settings = settings_factory(**PRODUCTION_VALUES, **google)
+
+    if valid:
+        validate_startup_config(settings)
+    else:
+        with pytest.raises(SettingsError) as excinfo:
+            validate_startup_config(settings)
+        assert GOOGLE_SECRET not in str(excinfo.value)
+
+
+GOOGLE_PAIR = {"google_client_id": "id", "google_client_secret": GOOGLE_SECRET}
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "https://app.example.com/api/auth/google/callback",
+        "https://APP.example.com/api/auth/google/callback",
+        "https://app.example.com:443/api/auth/google/callback",
+    ],
+)
+def test_production_redirect_uri_on_the_frontend_callback_is_accepted(
+    settings_factory: SettingsFactory, redirect_uri: str
+) -> None:
+    settings = settings_factory(
+        **PRODUCTION_VALUES, **GOOGLE_PAIR, google_redirect_uri=redirect_uri
+    )
+
+    validate_startup_config(settings)
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "https://evil.example.net/api/auth/google/callback",  # another site
+        "https://api.example.com/api/auth/google/callback",  # another host
+        "https://sub.app.example.com/api/auth/google/callback",  # a subdomain
+        "https://app.example.com:8443/api/auth/google/callback",  # another port
+        "https://app.example.com/auth/google/callback",  # wrong path
+        "https://app.example.com/api/auth/google/callback/",  # trailing slash
+        "https://app.example.com/api/auth/google/callback?next=/x",  # query
+        "https://user@app.example.com/api/auth/google/callback",  # userinfo
+    ],
+)
+def test_production_redirect_uri_off_the_frontend_callback_is_rejected(
+    settings_factory: SettingsFactory, redirect_uri: str
+) -> None:
+    settings = settings_factory(
+        **PRODUCTION_VALUES, **GOOGLE_PAIR, google_redirect_uri=redirect_uri
+    )
+
+    with pytest.raises(SettingsError) as excinfo:
+        validate_startup_config(settings)
+
+    message = str(excinfo.value)
+    assert list(excinfo.value.problems) == ["GOOGLE_REDIRECT_URI"]
+    assert "must be FRONTEND_URL + /api/auth/google/callback" in message
+    # Named by variable only: neither the URI nor any of its parts leak.
+    assert redirect_uri not in message
+    for part in ("evil.example.net", "api.example.com", "sub.app", "8443", "next=", "user@"):
+        assert part not in message
+    assert GOOGLE_SECRET not in message
+
+
+def test_production_env_redirect_uri_on_another_origin_is_named(
+    production_env: pytest.MonkeyPatch,
+) -> None:
+    error = _startup_error(
+        production_env,
+        {
+            "GOOGLE_CLIENT_ID": "id.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": GOOGLE_SECRET,
+            "GOOGLE_REDIRECT_URI": "https://evil.example.net/api/auth/google/callback",
+        },
+    )
+
+    message = str(error)
+    assert list(error.problems) == ["GOOGLE_REDIRECT_URI"]
+    assert "  - GOOGLE_REDIRECT_URI (must be FRONTEND_URL + /api/auth/google/callback" in message
+    assert "evil.example.net" not in message
+    _assert_no_secret_values(message)
+
+
+def test_redirect_uri_origin_rule_is_production_only(settings_factory: SettingsFactory) -> None:
+    settings = settings_factory(
+        **GOOGLE_PAIR,
+        google_redirect_uri="http://localhost:8000/api/auth/google/callback",
+        session_secret=SESSION_SECRET,
+    )
+
+    validate_startup_config(settings)
+
+
+def test_config_check_cli_prints_the_block_and_exits_non_zero(
+    clean_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clean_env.setenv("ENVIRONMENT", "production")
+    clean_env.setenv("SESSION_SECRET", SHORT_TOKEN_SECRET)
+
+    with pytest.raises(SystemExit) as excinfo:
+        config_main()
+
+    captured = capsys.readouterr()
+    assert excinfo.value.code == 1
+    assert "LaunchAudit cannot start in production" in captured.err
+    assert "SESSION_SECRET (too short" in captured.err
+    assert SHORT_TOKEN_SECRET not in captured.err + captured.out
+
+
+def test_config_check_cli_reports_ok(
+    production_env: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_main()
+
+    assert "configuration OK (ENVIRONMENT=production)" in capsys.readouterr().out

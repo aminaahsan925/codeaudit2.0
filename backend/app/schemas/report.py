@@ -48,3 +48,13 @@ class ReportResponse(BaseModel):
     previous_risk_score: float | None = None
     resolved_findings: list[Finding] = Field(default_factory=list)
     score_change: float | None = None
+    # Plain-language notes on what this run did not check, e.g.
+    # "Live site not checked: domain not verified". Empty when everything
+    # that was asked for was checked.
+    coverage_notes: list[str] = Field(default_factory=list)
+    # Why the verdict is stricter than the score alone, or null. Set when a
+    # live URL was given but not checked, which caps the verdict at fix_first.
+    verdict_reason: str | None = None
+    # Findings shown in the report that do not count towards the score or
+    # verdict (they come from tests, fixtures, examples or vendored code).
+    excluded_from_score: int = 0

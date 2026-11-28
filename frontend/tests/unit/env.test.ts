@@ -13,51 +13,19 @@ afterEach(() => {
 });
 
 describe("env", () => {
-  it("accepts a valid URL and strips trailing slashes", async () => {
+  it("reads NODE_ENV and needs no public API URL", async () => {
     vi.stubEnv("NODE_ENV", "development");
-    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "https://api.example.com//");
-    const { env, apiOrigin } = await loadEnv();
-    expect(env.NEXT_PUBLIC_API_BASE_URL).toBe("https://api.example.com");
-    expect(apiOrigin).toBe("https://api.example.com");
-  });
-
-  it("strips a trailing slash after a path; origin has no path", async () => {
-    vi.stubEnv("NODE_ENV", "test");
-    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "http://localhost:9000/v1/");
-    const { env, apiOrigin } = await loadEnv();
-    expect(env.NEXT_PUBLIC_API_BASE_URL).toBe("http://localhost:9000/v1");
-    expect(apiOrigin).toBe("http://localhost:9000");
-  });
-
-  it("defaults to localhost:8000 outside production", async () => {
-    vi.stubEnv("NODE_ENV", "development");
-    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "");
     const { env, isDevelopment, isProduction } = await loadEnv();
-    expect(env.NEXT_PUBLIC_API_BASE_URL).toBe("http://localhost:8000");
+    expect(env.NODE_ENV).toBe("development");
+    // Same-origin API: the deprecated base is always empty, so callers build /api/... paths.
+    expect(env.NEXT_PUBLIC_API_BASE_URL).toBe("");
     expect(isDevelopment).toBe(true);
     expect(isProduction).toBe(false);
   });
 
-  it.each(["not a url", "ftp://example.com", "javascript:alert(1)", "/relative"])(
-    "rejects invalid URL %s naming the variable",
-    async (value) => {
-      vi.stubEnv("NODE_ENV", "development");
-      vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", value);
-      await expect(loadEnv()).rejects.toThrow(/NEXT_PUBLIC_API_BASE_URL/);
-    },
-  );
-
-  it("fails in production when NEXT_PUBLIC_API_BASE_URL is missing", async () => {
+  it("loads in production without any API variable (the browser never needs one)", async () => {
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "");
-    await expect(loadEnv()).rejects.toThrow(
-      /NEXT_PUBLIC_API_BASE_URL is required in production/,
-    );
-  });
-
-  it("accepts production with the variable set", async () => {
-    vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "https://api.example.com");
+    vi.stubEnv("BACKEND_URL", "");
     const { env, isProduction } = await loadEnv();
     expect(env.NODE_ENV).toBe("production");
     expect(isProduction).toBe(true);
@@ -66,5 +34,70 @@ describe("env", () => {
   it("rejects an unknown NODE_ENV", async () => {
     vi.stubEnv("NODE_ENV", "staging");
     await expect(loadEnv()).rejects.toThrow(/NODE_ENV/);
+  });
+});
+
+describe("serverEnv (BACKEND_URL)", () => {
+  it("accepts an origin and strips trailing slashes", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("BACKEND_URL", "https://api.example.com//");
+    const { serverEnv } = await loadEnv();
+    expect(serverEnv()).toEqual({ BACKEND_URL: "https://api.example.com" });
+  });
+
+  it("accepts a plain http origin with a port (internal networks)", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("BACKEND_URL", "http://backend:8000");
+    const { serverEnv } = await loadEnv();
+    expect(serverEnv().BACKEND_URL).toBe("http://backend:8000");
+  });
+
+  it.each(["development", "test"])("defaults to localhost:8000 in %s", async (nodeEnv) => {
+    vi.stubEnv("NODE_ENV", nodeEnv);
+    vi.stubEnv("BACKEND_URL", "");
+    const { serverEnv } = await loadEnv();
+    expect(serverEnv().BACKEND_URL).toBe("http://localhost:8000");
+  });
+
+  it("is required in production", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("BACKEND_URL", "  ");
+    const { serverEnv } = await loadEnv();
+    expect(() => serverEnv()).toThrow(/BACKEND_URL is required in production/);
+  });
+
+  it.each([
+    "not a url",
+    "ftp://example.com",
+    "javascript:alert(1)",
+    "/relative",
+    "https://api.example.com/api",
+    "https://api.example.com/?x=1",
+  ])("rejects %s naming the variable", async (value) => {
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("BACKEND_URL", value);
+    const { serverEnv } = await loadEnv();
+    expect(() => serverEnv()).toThrow(/BACKEND_URL/);
+  });
+
+  it("parseServerEnv takes explicit input", async () => {
+    const { parseServerEnv } = await loadEnv();
+    expect(
+      parseServerEnv({ NODE_ENV: "test", BACKEND_URL: "https://x.example.com/" }),
+    ).toEqual({ BACKEND_URL: "https://x.example.com" });
+  });
+
+  it("parseServerEnv falls back to the old NEXT_PUBLIC_API_BASE_URL name", async () => {
+    const { parseServerEnv } = await loadEnv();
+    expect(
+      parseServerEnv({ NODE_ENV: "production", NEXT_PUBLIC_API_BASE_URL: "https://api.example.com" }),
+    ).toEqual({ BACKEND_URL: "https://api.example.com" });
+    expect(
+      parseServerEnv({
+        NODE_ENV: "production",
+        BACKEND_URL: "https://new.example.com",
+        NEXT_PUBLIC_API_BASE_URL: "https://old.example.com",
+      }),
+    ).toEqual({ BACKEND_URL: "https://new.example.com" });
   });
 });

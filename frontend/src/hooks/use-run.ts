@@ -21,17 +21,21 @@ export const RUN_POLL_INTERVAL_MS = 2_000;
 
 /**
  * One audit run, polled every 2 seconds while it is queued or running.
- * Polling stops on its own once the run reaches a terminal status.
+ * Polling stops on its own once the run reaches a terminal status. A failed
+ * poll keeps the last run and polling carries on, so a run that went quiet
+ * still turns "failed" here once the server marks it stale. Only a 404
+ * (gone, or not yours) stops it early.
  */
 export function useRun(runId: string | null) {
   return useQuery<AuditRun, ApiError>({
     queryKey: runQueryKey(runId ?? ""),
     queryFn: ({ signal }) => getRun(runId as string, { signal }),
     enabled: runId !== null,
-    refetchInterval: (query) =>
-      query.state.data && isActiveRunStatus(query.state.data.status)
-        ? RUN_POLL_INTERVAL_MS
-        : false,
+    refetchInterval: (query) => {
+      const { data, error } = query.state;
+      if (error?.code === "not_found") return false;
+      return data && isActiveRunStatus(data.status) ? RUN_POLL_INTERVAL_MS : false;
+    },
   });
 }
 

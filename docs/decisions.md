@@ -276,21 +276,74 @@ before the demo:
   and reads at most 5 MB, so a malicious target cannot exhaust server
   memory with a huge body.
 
+## Security hardening (Nov 2026)
+
+A second review found five more issues, fixed on `feat/security-hardening`:
+
+- **Zip uploads strip `.git`, scanners get a minimal env**: a malicious
+  `.git` in an upload could carry hooks and git config that execute when
+  a scanner runs git in the tree, so `extract_zip` now skips every member
+  under `.git/`. Scanner subprocesses run with only an allowlisted env:
+  `PATH`, a server-owned scanner `HOME` (shared so scanner caches stay
+  warm; a fresh HOME per call forced semgrep to re-download its rules
+  every time), and the proxy vars with credentials stripped (scanners
+  need the network for rules and advisories, and a proxied deployment
+  breaks without them). Trade-off: gitleaks history findings now fire
+  only for GitHub-clone runs, never for zip uploads.
+- **pip-audit runs with `--no-deps --disable-pip`**: without the flags it
+  resolves and can install the scanned project's packages. The flags
+  match the existing parser, which already skips transitive dependencies.
+- **Domain verification is server-generated, well-known URL only**: the
+  token used to be client-supplied, so the check proved nothing about
+  the requester. The server now issues a random token per domain and
+  owner (`POST /api/domains/verification`), stored server-side, and the
+  check (`POST /api/domains/verification/check`) fetches exactly
+  `https://<host>/.well-known/launchaudit-verification.txt` over HTTPS
+  through the SSRF-safe client and compares with the stored token. The
+  token file is re-fetched at run time, so removing the file unverifies
+  the domain. The meta-tag path is removed: a tag can be injected
+  through user content, a file needs host access. Verification is
+  HTTPS-only, so plain-HTTP sites cannot verify. The loopback demo path
+  is unchanged: local targets still verify with no token when loopback
+  checks are allowed. Guest tokens are scoped by domain only, since
+  guests have no identity.
+- **Runs, reports, artifacts and reruns check the owner**: a signed-in
+  user's run, report, artifacts, rerun and finding updates are
+  accessible only to that user (anyone else, signed in or not, gets 404
+  so the run's existence stays hidden). Shared reports stay public only
+  via their share token, and artifacts accept `?token=<share_token>` so
+  screenshots keep loading on shared reports. Guest runs stay open by
+  run id: there is no guest identity to check against.
+- **Homepage files restored**: merge 638d544 deleted `hero-mark.tsx`,
+  `sample-findings.tsx`, `sample-report.ts` and its test from the branch
+  line. They are restored verbatim from `origin/main` and wired back
+  into the graphics UI (mark above the headline, findings inside the
+  sample report card) without replacing the hero illustration, icon
+  cards or gauge dial.
+
 ## Known risks (accepted for the judges-only demo)
 
-- **DNS-rebinding TOCTOU (live client)**: validation resolves the hostname
-  and checks every answer, but the subsequent request resolves it again
-  independently, so an attacker domain with TTL 0 could pass validation
-  with a public answer and then connect to a private address. The proper
-  fix is IP pinning (connect to the validated address with the original
-  Host header and TLS SNI). Accepted for a judges-only demo with
-  semi-trusted guests; before any open public demo, either pin the
-  validated IP or put the backend behind an egress proxy that only
-  permits public destinations.
-- **Guest reruns are public by run id**: anyone who learns a run id can
-  rerun it and flip the original run's finding statuses. Documented
-  behavior for the demo; when real auth lands, reruns must check the
-  run's owner (or require the share token for guest runs).
+- **DNS-rebinding TOCTOU (live client)**: fixed on 2026-11-29. Each host
+  is resolved once, every address must be public, and the connection goes
+  to that checked address with the original Host header and TLS SNI;
+  redirects are checked again.
+- **Spoofable client IP for guest rate limits** (2026-11-29): with
+  `TRUSTED_PROXY_HOPS=2` (Vercel, then Azure ingress), a client that calls
+  the Azure ingress directly can forge `X-Forwarded-For` and get a fresh
+  guest bucket. The ingress has to stay public because Vercel has no fixed
+  egress IPs. Fix before an open launch: have the Next proxy add a secret
+  header and trust `X-Forwarded-For` only when it matches.
+- **Guest domain tokens are shared per host** (2026-11-29): once a site
+  owner verifies as a guest, any guest can run live checks on that host
+  while the file stays up. Requiring sign-in for live checks closes it.
+- **Sign-out does not revoke the session server-side** (2026-11-29):
+  sessions are 30-day signed tokens, so a stolen cookie stays valid after
+  sign-out. A per-user session version checked on every request fixes it.
+- **Guest runs are public by run id**: anyone who learns a guest run id
+  can read it, rerun it and flip its finding statuses. Owned runs now
+  check the owner (see Security hardening above); guest runs have no
+  identity to check against, so they stay open. Requiring the share
+  token for guest runs would close this.
 - **No retention sweep**: uploaded zips and screenshots are kept
   indefinitely under `artifact_dir`. Add a retention job before a
   long-running deployment.
@@ -313,3 +366,52 @@ before the demo:
   is an open dependency decision.
 - **Line endings**: `.gitattributes` forces LF so Windows and macOS checkouts
   produce identical diffs.
+
+## Launch readiness (2026-11-29)
+
+- **Same-origin API proxy, not cross-site cookies** (2026-11-29): the
+  frontend rewrites `/api/*` to `BACKEND_URL` (`next.config.ts`), so the
+  session cookie is first-party, host-only and `SameSite=Lax`. Cross-site
+  cookies (`SameSite=None` on the API domain) break in browsers that block
+  third-party cookies. `BACKEND_URL` is server-only and required in
+  production builds; `NEXT_PUBLIC_API_BASE_URL` is gone.
+- **Double-submit CSRF** (2026-11-29): sign-in and `GET /api/auth/csrf`
+  set a readable `launchaudit_csrf` cookie; state-changing requests that
+  carry the session cookie must echo it in `X-CSRF-Token` and, if they send
+  `Origin`, come from a trusted origin. Otherwise `403 csrf_failed`. No
+  server-side token store needed. Requests without the session cookie
+  (guests, Bearer clients) are not checked: there is no ambient credential
+  to abuse.
+- **Server-issued domain tokens, meta tag dropped** (2026-11-29): the
+  client asks `POST /api/domains/verification` for a token scoped to
+  (host, owner) and serves it at
+  `https://<host>/.well-known/launchaudit-verification.txt`. Runs and
+  reruns no longer accept `domain_token`; they look up the stored token.
+  A meta tag can be injected through user content; a file needs host access.
+- **Trusted proxy hops for rate limiting** (2026-11-29): uvicorn runs with
+  `--no-proxy-headers`, and the guest IP is the `X-Forwarded-For` entry
+  `TRUSTED_PROXY_HOPS` from the right (default 1). Leftmost entries are
+  client-controlled and never used. Recommended `2` for browser -> Vercel ->
+  Azure ingress, with the Azure ingress restricted to Vercel; otherwise a
+  direct caller picks its own key. Signed-in callers are keyed by user id.
+- **Default scan excludes and low-confidence test paths** (2026-11-29):
+  `SCAN_EXCLUDE_PATTERNS` defaults to tests, fixtures, examples, demo-app,
+  vendored and built code. Findings that still come from a test-like path
+  are marked low confidence, shown in the report, and left out of the score
+  and verdict (`excluded_from_score`), so deliberate test values and
+  sample code never decide whether an app can launch.
+- **Startup sweep plus heartbeat and timeout for runs** (2026-11-29): audits
+  run in the API process, so a restart or new revision kills them. On
+  startup, runs left active by a previous process are failed (runs that
+  heartbeated recently are spared, in case another replica owns them).
+  Reads fail any run silent for `RUN_STALE_AFTER_SECONDS` or running longer
+  than `RUN_TIMEOUT_SECONDS`, with a user-facing reason. Coverage fields
+  (`code_checked`, `live_checked`, `journey_ran`, skip reasons) and report
+  `coverage_notes` / `verdict_reason` say honestly what was not checked; an
+  unchecked live URL caps the verdict at `fix_first`.
+- **`ARTIFACTS_DIR` on persistent storage** (2026-11-29): uploads (needed
+  for zip reruns) and screenshots live under `ARTIFACTS_DIR/<run-id>/`
+  (old name `ARTIFACT_DIR` still read). In production it is an Azure Files
+  mount at `/app/artifacts`, since the container disk is wiped on every
+  revision. A missing file is a normal `404 artifact_missing`, not a 500.
+  Temp clone and extract dirs are always removed in a `finally`.
