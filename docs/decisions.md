@@ -296,8 +296,8 @@ A second review found five more issues, fixed on `feat/security-hardening`:
 - **Domain verification is server-generated, well-known URL only**: the
   token used to be client-supplied, so the check proved nothing about
   the requester. The server now issues a random token per domain and
-  owner (`POST /api/verification/token`), stored server-side, and the
-  check (`POST /api/verification/check`) fetches exactly
+  owner (`POST /api/domains/verification`), stored server-side, and the
+  check (`POST /api/domains/verification/check`) fetches exactly
   `https://<host>/.well-known/launchaudit-verification.txt` over HTTPS
   through the SSRF-safe client and compares with the stored token. The
   token file is re-fetched at run time, so removing the file unverifies
@@ -309,7 +309,7 @@ A second review found five more issues, fixed on `feat/security-hardening`:
   guests have no identity.
 - **Runs, reports, artifacts and reruns check the owner**: a signed-in
   user's run, report, artifacts, rerun and finding updates are
-  accessible only to that user (no token gets 401, a non-owner gets 404
+  accessible only to that user (anyone else, signed in or not, gets 404
   so the run's existence stays hidden). Shared reports stay public only
   via their share token, and artifacts accept `?token=<share_token>` so
   screenshots keep loading on shared reports. Guest runs stay open by
@@ -323,15 +323,10 @@ A second review found five more issues, fixed on `feat/security-hardening`:
 
 ## Known risks (accepted for the judges-only demo)
 
-- **DNS-rebinding TOCTOU (live client)**: validation resolves the hostname
-  and checks every answer, but the subsequent request resolves it again
-  independently, so an attacker domain with TTL 0 could pass validation
-  with a public answer and then connect to a private address. The proper
-  fix is IP pinning (connect to the validated address with the original
-  Host header and TLS SNI). Accepted for a judges-only demo with
-  semi-trusted guests; before any open public demo, either pin the
-  validated IP or put the backend behind an egress proxy that only
-  permits public destinations.
+- **DNS-rebinding TOCTOU (live client)**: fixed on 2026-11-29. Each host
+  is resolved once, every address must be public, and the connection goes
+  to that checked address with the original Host header and TLS SNI;
+  redirects are checked again.
 - **Guest runs are public by run id**: anyone who learns a guest run id
   can read it, rerun it and flip its finding statuses. Owned runs now
   check the owner (see Security hardening above); guest runs have no
@@ -359,3 +354,52 @@ A second review found five more issues, fixed on `feat/security-hardening`:
   is an open dependency decision.
 - **Line endings**: `.gitattributes` forces LF so Windows and macOS checkouts
   produce identical diffs.
+
+## Launch readiness (2026-11-29)
+
+- **Same-origin API proxy, not cross-site cookies** (2026-11-29): the
+  frontend rewrites `/api/*` to `BACKEND_URL` (`next.config.ts`), so the
+  session cookie is first-party, host-only and `SameSite=Lax`. Cross-site
+  cookies (`SameSite=None` on the API domain) break in browsers that block
+  third-party cookies. `BACKEND_URL` is server-only and required in
+  production builds; `NEXT_PUBLIC_API_BASE_URL` is gone.
+- **Double-submit CSRF** (2026-11-29): sign-in and `GET /api/auth/csrf`
+  set a readable `launchaudit_csrf` cookie; state-changing requests that
+  carry the session cookie must echo it in `X-CSRF-Token` and, if they send
+  `Origin`, come from a trusted origin. Otherwise `403 csrf_failed`. No
+  server-side token store needed. Requests without the session cookie
+  (guests, Bearer clients) are not checked: there is no ambient credential
+  to abuse.
+- **Server-issued domain tokens, meta tag dropped** (2026-11-29): the
+  client asks `POST /api/domains/verification` for a token scoped to
+  (host, owner) and serves it at
+  `https://<host>/.well-known/launchaudit-verification.txt`. Runs and
+  reruns no longer accept `domain_token`; they look up the stored token.
+  A meta tag can be injected through user content; a file needs host access.
+- **Trusted proxy hops for rate limiting** (2026-11-29): uvicorn runs with
+  `--no-proxy-headers`, and the guest IP is the `X-Forwarded-For` entry
+  `TRUSTED_PROXY_HOPS` from the right (default 1). Leftmost entries are
+  client-controlled and never used. Recommended `2` for browser -> Vercel ->
+  Azure ingress, with the Azure ingress restricted to Vercel; otherwise a
+  direct caller picks its own key. Signed-in callers are keyed by user id.
+- **Default scan excludes and low-confidence test paths** (2026-11-29):
+  `SCAN_EXCLUDE_PATTERNS` defaults to tests, fixtures, examples, demo-app,
+  vendored and built code. Findings that still come from a test-like path
+  are marked low confidence, shown in the report, and left out of the score
+  and verdict (`excluded_from_score`), so deliberate test values and
+  sample code never decide whether an app can launch.
+- **Startup sweep plus heartbeat and timeout for runs** (2026-11-29): audits
+  run in the API process, so a restart or new revision kills them. On
+  startup, runs left active by a previous process are failed (runs that
+  heartbeated recently are spared, in case another replica owns them).
+  Reads fail any run silent for `RUN_STALE_AFTER_SECONDS` or running longer
+  than `RUN_TIMEOUT_SECONDS`, with a user-facing reason. Coverage fields
+  (`code_checked`, `live_checked`, `journey_ran`, skip reasons) and report
+  `coverage_notes` / `verdict_reason` say honestly what was not checked; an
+  unchecked live URL caps the verdict at `fix_first`.
+- **`ARTIFACTS_DIR` on persistent storage** (2026-11-29): uploads (needed
+  for zip reruns) and screenshots live under `ARTIFACTS_DIR/<run-id>/`
+  (old name `ARTIFACT_DIR` still read). In production it is an Azure Files
+  mount at `/app/artifacts`, since the container disk is wiped on every
+  revision. A missing file is a normal `404 artifact_missing`, not a 500.
+  Temp clone and extract dirs are always removed in a `finally`.

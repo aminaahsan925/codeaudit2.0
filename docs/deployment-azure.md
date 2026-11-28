@@ -214,8 +214,8 @@ az containerapp create \
     ENVIRONMENT=production \
     DATABASE_URL=secretref:database-url \
     SESSION_SECRET=secretref:session-secret \
-    FRONTEND_URL=https://<frontend-domain> \
-    CORS_ORIGINS=https://<frontend-domain> \
+    FRONTEND_URL=https://<vercel-domain> \
+    CORS_ORIGINS=https://<vercel-domain> \
     GOOGLE_CLIENT_ID=<google-client-id> \
     GOOGLE_CLIENT_SECRET=secretref:google-client-secret \
     DEMO_LOGIN_ENABLED=false \
@@ -223,8 +223,21 @@ az containerapp create \
     GEMINI_API_KEY=secretref:gemini-api-key \
     GROQ_API_KEY=secretref:groq-api-key \
     AUDIT_RATE_LIMIT_PER_HOUR=10 \
-    TRUSTED_PROXY_HOPS=2
+    TRUSTED_PROXY_HOPS=2 \
+    RUN_TIMEOUT_SECONDS=900 \
+    RUN_HEARTBEAT_SECONDS=15 \
+    RUN_STALE_AFTER_SECONDS=180
 ```
+
+`--registry-identity system` turns on the app's system-assigned managed
+identity, gives it `AcrPull` on the registry and pulls with it (no
+registry password). The CLI creates that role assignment as you, so you
+need permission to assign roles on the registry (Owner or User Access
+Administrator). Without it, create the app and then run
+`az containerapp registry set --name <app-name> --resource-group
+<resource-group> --server <registry-name>.azurecr.io --identity system`
+as someone who has it, or check the app's Registries and Identity pages
+in the portal.
 
 Leave out the secrets and variables for features you do not use (for
 example no Google sign-in, or no AI review keys). To change a secret
@@ -246,7 +259,7 @@ revision or run the deploy workflow.
 |---|---|---|
 | `ENVIRONMENT` | no | `production`. Required; there is no default. |
 | `DATABASE_URL` | yes | `postgresql+psycopg://...` URL from step 2. |
-| `SESSION_SECRET` | yes | Signs session tokens. At least 32 random characters. Required in production. |
+| `SESSION_SECRET` | yes | Signs session tokens. At least 32 random characters. Required in production. Generate with `python -c "import secrets;print(secrets.token_urlsafe(48))"`. |
 | `FRONTEND_URL` | no | Public https origin of the Vercel frontend, no path. |
 | `CORS_ORIGINS` | no | Comma-separated https origins; must include `FRONTEND_URL`. Never `*`. |
 | `GOOGLE_CLIENT_ID` | no | Google sign-in client ID (optional feature). |
@@ -257,11 +270,31 @@ revision or run the deploy workflow.
 | `GEMINI_API_KEY` | yes | Optional AI review provider key. |
 | `GROQ_API_KEY` | yes | Optional AI review provider key. |
 | `AUDIT_RATE_LIMIT_PER_HOUR` | no | Audits per hour per user or guest IP. Default 10. |
-| `TRUSTED_PROXY_HOPS` | no | `2` for browser -> Vercel -> Azure ingress, so guests are rate-limited by their own IP. Use `1` if clients can reach the Azure ingress directly. |
+| `TRUSTED_PROXY_HOPS` | no | `2` for browser -> Vercel -> Azure ingress, so guests are rate-limited by their own IP. Only safe when the ingress accepts traffic from Vercel alone; use `1` if clients can reach the Azure ingress directly. Default 1. |
+| `RUN_TIMEOUT_SECONDS` | no | A run longer than this is failed. Default 900. |
+| `RUN_HEARTBEAT_SECONDS` | no | How often a running audit reports life. Default 15. |
+| `RUN_STALE_AFTER_SECONDS` | no | A run silent this long is failed as stale. Default 180. |
+| `SCAN_EXCLUDE_PATTERNS` | no | Comma-separated globs the scanner skips. Unset keeps the defaults (tests, fixtures, examples, vendored and built code). |
+| `MAX_REQUEST_BYTES` | no | Request body limit. Default 10485760 (10 MiB). |
+| `LOG_LEVEL` | no | Default `INFO`. |
 
-See `docs/google-signin-setup.md` for creating the Google OAuth client.
-Register `https://<frontend-domain>/api/auth/google/callback` (or your
-`GOOGLE_REDIRECT_URI`) as the authorized redirect URI.
+Must stay unset in production: `API_AUTH_TOKEN` (startup fails if set)
+and `ALLOW_LOOPBACK_LIVE_CHECKS` (leave false). The container checks the
+configuration before migrating and starting (`python -m app.core.config`
+in `backend/start.sh`) and lists every bad variable by name, never by
+value. Production also requires `CORS_ORIGINS` to include `FRONTEND_URL`,
+https origins only.
+
+### Google OAuth client
+
+See `docs/google-signin-setup.md` for creating the client. Google calls
+back through the Vercel proxy, not the Azure URL. On the OAuth client:
+
+- **Authorized JavaScript origins**: `https://<vercel-domain>`
+- **Authorized redirect URIs**: `https://<vercel-domain>/api/auth/google/callback`
+
+Leave `GOOGLE_REDIRECT_URI` unset (it defaults to `FRONTEND_URL` +
+`/api/auth/google/callback`), or set it to exactly that URL.
 
 ## 6. Mount the Azure Files volume at /app/artifacts
 
@@ -290,9 +323,17 @@ properties:
       - name: artifacts
         storageName: artifacts
         storageType: AzureFile
-        # The image runs as uid/gid 10001, not root.
-        mountOptions: uid=10001,gid=10001,dir_mode=0750,file_mode=0640
+        # One comma-separated string. The image runs as uid/gid 10001,
+        # not root; without uid/gid the SMB share mounts as root and the
+        # app cannot write to it.
+        mountOptions: "uid=10001,gid=10001,dir_mode=0750,file_mode=0640"
 ```
+
+`mountOptions` is supported for `AzureFile` (SMB) volumes on Container
+Apps. If your CLI or API version drops it on update, set the same mount
+options on the volume in the portal (Container App > Volumes) and check
+that the app can write: a failed write shows up in the logs as a
+permission error when the first zip is uploaded.
 
 Apply it, then delete the local file (it describes your app):
 
@@ -348,6 +389,20 @@ build time.
 
 Then set `FRONTEND_URL` and `CORS_ORIGINS` on the Container App to the
 Vercel production domain (step 5), so redirects and CORS match.
+`NEXT_PUBLIC_API_BASE_URL` is no longer read; remove it from Vercel if
+it is still set.
+
+### Restricting the Azure ingress
+
+`TRUSTED_PROXY_HOPS=2` trusts the second-from-right `X-Forwarded-For`
+entry, which only Vercel sets. A client that calls the Azure URL directly
+controls that entry and can pick its own guest rate-limit key. If your
+Vercel plan gives fixed egress IPs, allow only those with
+`az containerapp ingress access-restriction set --action Allow
+--ip-address <cidr> --rule-name vercel ...` (check the current rule
+options in the portal under Ingress > IP restrictions). Without fixed IPs,
+accept the risk or set `TRUSTED_PROXY_HOPS=1`, which rate-limits guests
+per Vercel egress IP instead.
 
 ## Checklist
 
@@ -357,3 +412,7 @@ Vercel production domain (step 5), so redirects and CORS match.
 - [ ] `DATABASE_URL` points at the flexible server with `postgresql+psycopg://` and `sslmode=require`.
 - [ ] All secret values are Container Apps secrets referenced with `secretref:`.
 - [ ] Vercel `BACKEND_URL` points at the Container App, and `/api/health` answers through the frontend domain.
+- [ ] `FRONTEND_URL` is the Vercel https origin and `CORS_ORIGINS` includes it.
+- [ ] Google client: JavaScript origin `https://<vercel-domain>`, redirect URI `https://<vercel-domain>/api/auth/google/callback`.
+- [ ] `API_AUTH_TOKEN` is unset; `DEMO_LOGIN_ENABLED` is `true` only if you want demo sign-in.
+- [ ] `TRUSTED_PROXY_HOPS` matches how traffic reaches the API (2 behind Vercel, ingress restricted).

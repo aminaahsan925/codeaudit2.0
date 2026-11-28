@@ -65,8 +65,15 @@ cd codeaudit2.0
 pre-commit install
 ```
 
-Copy each `.env.example` to `.env` (root, `backend/`, `frontend/`) and fill in
-the values. Never commit `.env` files.
+Copy the env examples and fill in the values. Never commit real env files.
+
+- `backend/.env.example` -> `backend/.env`: every backend setting by name.
+  Sign-in needs `SESSION_SECRET` (32+ characters); check a config with
+  `uv run python -m app.core.config`.
+- `frontend/.env.example` -> `frontend/.env.local`: only `BACKEND_URL`
+  (server-side; the browser calls `/api/*` on the frontend origin and Next
+  proxies it). Defaults to `http://localhost:8000` in development.
+- `.env.example` -> `.env`: Postgres values for `docker compose`.
 
 ### Run the backend
 
@@ -98,6 +105,15 @@ app is unaffected).
 ```bash
 docker compose up --build
 ```
+
+## Deploy
+
+Backend on Azure Container Apps, frontend on Vercel:
+[docs/deployment-azure.md](docs/deployment-azure.md). Production needs
+`ENVIRONMENT=production`, a `postgresql+psycopg://` `DATABASE_URL`,
+`SESSION_SECRET`, `FRONTEND_URL` and `CORS_ORIGINS` (https, including
+`FRONTEND_URL`), persistent storage at `ARTIFACTS_DIR`, and `BACKEND_URL`
+in Vercel. API reference: [docs/api-contract.md](docs/api-contract.md).
 
 ## Checks
 

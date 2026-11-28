@@ -3,7 +3,7 @@
 #
 # Runs the database migrations first (the deployed database starts empty,
 # and the app expects the migrated schema), then starts the API server.
-# Used as the Docker image CMD; see docs/deployment.md.
+# Used as the Docker image CMD; see docs/deployment-azure.md.
 
 set -eu
 
