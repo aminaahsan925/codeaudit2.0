@@ -8,9 +8,9 @@ class RerunRequest(BaseModel):
 
     Journey credentials are never persisted: a rerun copies only the
     project name, repo URL and live URL from the original run, so the
-    caller supplies fresh credentials (and a fresh domain token) here.
+    caller supplies fresh credentials here. Domain verification is
+    server-issued and looked up per owner and host, so no token is sent.
     """
 
     journey_email: str | None = Field(default=None, max_length=320)
     journey_password: str | None = Field(default=None, max_length=1024)
-    domain_token: str | None = Field(default=None, max_length=1024)

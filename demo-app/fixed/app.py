@@ -14,7 +14,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
@@ -136,6 +136,19 @@ def cart_items(request):
             total += row["price"] * qty
     conn.close()
     return items, total
+
+
+@app.get("/.well-known/launchaudit-verification.txt", response_class=PlainTextResponse)
+def launchaudit_verification():
+    """Serve the LaunchAudit-issued domain token (POST /api/domains/verification).
+
+    Set LAUNCHAUDIT_VERIFICATION_TOKEN to the token LaunchAudit gave you.
+    Unset means this host does not claim verification: answer 404.
+    """
+    token = os.environ.get("LAUNCHAUDIT_VERIFICATION_TOKEN", "").strip()
+    if not token:
+        return PlainTextResponse("Not found", status_code=404)
+    return PlainTextResponse(token)
 
 
 @app.get("/", response_class=HTMLResponse)
