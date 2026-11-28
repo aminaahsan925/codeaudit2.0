@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, CircleDashed, LoaderCircle, Minus, X, type LucideIcon } from "lucide-react";
+import { Check, CircleDashed, CircleDot, LoaderCircle, Minus, X, type LucideIcon } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import * as m from "motion/react-m";
 
@@ -13,6 +13,12 @@ const NODE: Record<StageState, { icon: LucideIcon; node: string; text: string; s
   done: {
     icon: Check,
     node: "bg-foreground text-background",
+    text: "text-muted-foreground",
+  },
+  // It happened, but the outcome is not known yet, so it is never drawn as a check.
+  ran: {
+    icon: CircleDot,
+    node: "bg-card text-foreground ring-1 ring-input",
     text: "text-muted-foreground",
   },
   running: {
@@ -39,9 +45,12 @@ const NODE: Record<StageState, { icon: LucideIcon; node: string; text: string; s
   skipped: {
     icon: Minus,
     node: "bg-sunken text-muted-foreground ring-1 ring-border",
-    text: "text-muted-foreground",
+    text: "text-foreground font-semibold",
   },
 };
+
+const STARTED: ReadonlySet<StageState> = new Set(["done", "ran", "running", "failed"]);
+const QUIET: ReadonlySet<StageState> = new Set(["pending", "not_run", "skipped"]);
 
 function StageNode({ state }: { state: StageState }) {
   const { icon: Icon, node, spin } = NODE[state];
@@ -70,13 +79,13 @@ function StageNode({ state }: { state: StageState }) {
 /**
  * The audit as a vertical pipeline. Each stage pairs its state word with an
  * icon, so the state never depends on colour. The rail turns solid ink up
- * to the furthest stage that has started.
+ * to the furthest stage that has started. A skipped stage says why in ink,
+ * not muted grey, so a gap in the audit is easy to see.
  */
 export function RunPipeline({ stages, className }: { stages: StageView[]; className?: string }) {
-  // The rail is solid up to the furthest stage that has started.
   let reached = -1;
   stages.forEach((stage, index) => {
-    if (stage.state === "done" || stage.state === "running" || stage.state === "failed") reached = index;
+    if (STARTED.has(stage.state)) reached = index;
   });
 
   return (
@@ -85,8 +94,7 @@ export function RunPipeline({ stages, className }: { stages: StageView[]; classN
         const { text } = NODE[stage.state];
         const last = index === stages.length - 1;
         const solidRail = index < reached;
-        const detail =
-          stage.state === "skipped" ? "Skipped because the audit has no live URL." : stage.detail;
+        const skipped = stage.state === "skipped";
         return (
           <li
             key={stage.id}
@@ -105,20 +113,25 @@ export function RunPipeline({ stages, className }: { stages: StageView[]; classN
             )}
             <StageNode state={stage.state} />
             <div className="flex min-w-0 flex-1 flex-col gap-0.5 pt-0.5">
-              <div className="flex items-baseline justify-between gap-3">
+              <div className="flex min-w-0 items-baseline justify-between gap-3">
                 <p
                   className={cn(
-                    "font-medium",
-                    stage.state === "pending" || stage.state === "not_run" || stage.state === "skipped"
-                      ? "text-muted-foreground"
-                      : "text-foreground",
+                    "min-w-0 font-medium",
+                    QUIET.has(stage.state) ? "text-muted-foreground" : "text-foreground",
                   )}
                 >
                   {stage.label}
                 </p>
                 <span className={cn("shrink-0 text-sm", text)}>{STAGE_STATE_LABEL[stage.state]}</span>
               </div>
-              <p className="max-w-prose text-sm text-muted-foreground">{detail}</p>
+              <p
+                className={cn(
+                  "max-w-prose text-sm break-words",
+                  skipped ? "text-foreground" : "text-muted-foreground",
+                )}
+              >
+                {stage.note ?? stage.detail}
+              </p>
             </div>
           </li>
         );
