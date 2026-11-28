@@ -24,7 +24,9 @@ export default defineConfig({
     url: baseURL,
     reuseExistingServer: true,
     env: {
-      NEXT_PUBLIC_API_BASE_URL: "http://localhost:8000",
+      // Server-side target of the /api/* proxy. E2E tests mock /api/* in the
+      // browser with page.route, so no backend needs to run.
+      BACKEND_URL: "http://localhost:8000",
     },
     timeout: 120_000,
   },

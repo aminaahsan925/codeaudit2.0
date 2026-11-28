@@ -1,7 +1,5 @@
 import type { components } from "@/types/api";
 
-import { env } from "@/lib/env";
-
 import { apiClient, apiRequest, type RequestOptions } from "./client";
 
 export type MeResponse = components["schemas"]["MeResponse"];
@@ -9,9 +7,13 @@ export type ProvidersResponse = components["schemas"]["ProvidersResponse"];
 export type SessionResponse = components["schemas"]["SessionResponse"];
 export type UserResponse = components["schemas"]["UserResponse"];
 
-/** Full URL of the backend's Google login redirect (a browser navigation). */
+/**
+ * Same-origin path of the Google login redirect. Use it as a plain link
+ * (a full-page navigation), never a fetch or client-side route: the
+ * backend answers with a 302 to Google.
+ */
 export function googleLoginUrl(): string {
-  return `${env.NEXT_PUBLIC_API_BASE_URL}/api/auth/google/login`;
+  return "/api/auth/google/login";
 }
 
 /** Which sign-in options the backend currently offers. Public, no auth. */
@@ -45,7 +47,7 @@ export async function demoLogin(
   );
 }
 
-/** Tells the backend the session is done; the token is discarded client-side. */
+/** Ends the session; the backend clears the session cookie. */
 export async function logout(options?: RequestOptions): Promise<void> {
   await apiRequest(
     ({ signal }) => apiClient.POST("/api/auth/logout", { signal }),

@@ -1,7 +1,8 @@
 "use client";
 
-import { useAuth, useProviders, useSignOut } from "@/hooks/use-auth";
-import { googleLoginUrl } from "@/lib/api";
+import { useState } from "react";
+
+import { useAuth, useSignOut } from "@/hooks/use-auth";
 
 import { ButtonLink } from "./button-link";
 import { Button } from "./ui/button";
@@ -17,13 +18,14 @@ function initialsFor(
 
 /**
  * Header auth state: the signed-in user's picture and name with a sign-out
- * button, or a compact sign-in link when signed out. Demo users get a
- * visible "Demo" label so the account is never mistaken for a real one.
+ * button, or a "Sign in" link to /sign-in whenever nobody is signed in
+ * (whatever sign-in options the backend offers). Demo users get a visible
+ * "Demo" label so the account is never mistaken for a real one.
  */
 export function AuthControls() {
   const { user, isSignedIn, isLoading } = useAuth();
-  const providers = useProviders();
   const signOut = useSignOut();
+  const [pictureFailed, setPictureFailed] = useState(false);
 
   if (isLoading) {
     return (
@@ -37,7 +39,7 @@ export function AuthControls() {
   if (isSignedIn && user) {
     return (
       <div className="flex items-center gap-2">
-        {user.picture_url ? (
+        {user.picture_url && !pictureFailed ? (
           /* Plain img: the avatar is an external Google URL, and next/image
              cannot optimize remote pictures without remote-pattern config. */
           /* eslint-disable-next-line @next/next/no-img-element */
@@ -45,6 +47,7 @@ export function AuthControls() {
             src={user.picture_url}
             alt=""
             referrerPolicy="no-referrer"
+            onError={() => setPictureFailed(true)}
             className="size-8 rounded-full object-cover"
           />
         ) : (
@@ -55,11 +58,12 @@ export function AuthControls() {
             {initialsFor(user.name, user.email)}
           </span>
         )}
-        <span className="hidden max-w-40 truncate text-sm font-medium sm:block">
+        {/* Visible from sm up; screen readers always get the name. */}
+        <span className="sr-only max-w-40 truncate text-sm font-medium sm:not-sr-only sm:block">
           {user.name ?? user.email}
         </span>
         {user.demo ? (
-          <span className="hidden rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground sm:block">
+          <span className="rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground">
             Demo
           </span>
         ) : null}
@@ -70,13 +74,9 @@ export function AuthControls() {
     );
   }
 
-  if (providers.data?.google) {
-    return (
-      <ButtonLink href={googleLoginUrl()} variant="outline" size="sm">
-        Sign in
-      </ButtonLink>
-    );
-  }
-
-  return null;
+  return (
+    <ButtonLink href="/sign-in" variant="outline" size="sm">
+      Sign in
+    </ButtonLink>
+  );
 }

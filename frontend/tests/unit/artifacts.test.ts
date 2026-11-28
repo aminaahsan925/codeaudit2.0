@@ -5,9 +5,9 @@ import { artifactUrl, resolveScreenshotUrl } from "@/lib/artifacts";
 import { RUN_ID } from "./fixtures";
 
 describe("artifactUrl", () => {
-  it("builds the API artifact URL", () => {
+  it("builds a same-origin artifact path", () => {
     expect(artifactUrl(RUN_ID, "signup.png")).toBe(
-      `http://localhost:8000/api/runs/${RUN_ID}/artifacts/signup.png`,
+      `/api/runs/${RUN_ID}/artifacts/signup.png`,
     );
   });
 });
@@ -15,14 +15,14 @@ describe("artifactUrl", () => {
 describe("resolveScreenshotUrl", () => {
   it("resolves a bare filename against the run's artifacts", () => {
     expect(resolveScreenshotUrl(RUN_ID, "signup.png")).toBe(
-      `http://localhost:8000/api/runs/${RUN_ID}/artifacts/signup.png`,
+      `/api/runs/${RUN_ID}/artifacts/signup.png`,
     );
   });
 
-  it("resolves a relative API path against the API origin", () => {
+  it("keeps a same-origin API path as is", () => {
     expect(
       resolveScreenshotUrl(RUN_ID, `/api/runs/${RUN_ID}/artifacts/checkout.png`),
-    ).toBe(`http://localhost:8000/api/runs/${RUN_ID}/artifacts/checkout.png`);
+    ).toBe(`/api/runs/${RUN_ID}/artifacts/checkout.png`);
   });
 
   it("passes an absolute URL through unchanged", () => {
@@ -38,5 +38,12 @@ describe("resolveScreenshotUrl", () => {
   it("rejects path traversal in a bare filename", () => {
     expect(resolveScreenshotUrl(RUN_ID, "../secret.png")).toBeNull();
     expect(resolveScreenshotUrl(RUN_ID, "sub/dir.png")).toBeNull();
+  });
+
+  it("rejects path traversal in an API path", () => {
+    expect(
+      resolveScreenshotUrl(RUN_ID, `/api/runs/${RUN_ID}/../../auth/me`),
+    ).toBeNull();
+    expect(resolveScreenshotUrl(RUN_ID, String.raw`/api/runs/x\y.png`)).toBeNull();
   });
 });

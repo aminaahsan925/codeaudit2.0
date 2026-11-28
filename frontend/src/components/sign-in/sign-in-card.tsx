@@ -1,10 +1,13 @@
-import { ButtonLink } from "@/components/button-link";
-import { SignInButton } from "@/components/sign-in-button";
+import { Suspense } from "react";
+
 import { LogoMark } from "@/components/wordmark";
 
+import { SignInOptions, SignInOptionsSkeleton } from "./sign-in-options";
+
 /**
- * Sign-in card: the sign-in options the backend offers (Google, or the
- * labelled demo sign-in), plus continuing without an account.
+ * Sign-in card: any error from a failed Google sign-in, the sign-in
+ * options the backend offers (Google, or the labelled demo sign-in), and
+ * continuing without an account.
  */
 export function SignInCard() {
   return (
@@ -21,22 +24,10 @@ export function SignInCard() {
       </p>
 
       <div className="mt-8">
-        {/* Google or demo sign-in, depending on what the backend offers. */}
-        <SignInButton />
+        <Suspense fallback={<SignInOptionsSkeleton />}>
+          <SignInOptions />
+        </Suspense>
       </div>
-
-      <div className="my-6 flex items-center gap-3 text-sm text-muted-foreground">
-        <span aria-hidden="true" className="h-px flex-1 bg-border" />
-        or
-        <span aria-hidden="true" className="h-px flex-1 bg-border" />
-      </div>
-
-      <ButtonLink href="/audits/new" size="lg" className="w-full">
-        Continue without an account
-      </ButtonLink>
-      <p className="mt-3 text-[0.8125rem] text-muted-foreground">
-        Without an account, you open each report from its link. Keep the link safe.
-      </p>
     </section>
   );
 }

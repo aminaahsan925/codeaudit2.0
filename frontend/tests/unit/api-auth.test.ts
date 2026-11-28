@@ -89,21 +89,20 @@ describe("auth API helpers", () => {
     expect(req.method).toBe("POST");
   });
 
-  it("googleLoginUrl points at the backend login redirect", () => {
-    expect(googleLoginUrl()).toBe(
-      "http://localhost:8000/api/auth/google/login",
-    );
+  it("googleLoginUrl is the same-origin login redirect path", () => {
+    expect(googleLoginUrl()).toBe("/api/auth/google/login");
   });
 });
 
 describe("session cookie on API calls", () => {
-  it("sends cookies with every request", async () => {
+  it("sends the first-party cookie with every request, same-origin only", async () => {
     const fetchMock = stubFetch(async () =>
       json({ google: false, demo: true }),
     );
     await getProviders();
     const req = fetchMock.mock.calls[0]![0];
-    expect(req.credentials).toBe("include");
+    expect(req.credentials).toBe("same-origin");
+    expect(new URL(req.url).origin).toBe(window.location.origin);
   });
 
   it("never sends an Authorization header: the token lives in the cookie", async () => {
