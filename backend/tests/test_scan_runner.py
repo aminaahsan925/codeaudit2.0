@@ -1,6 +1,7 @@
 """Tests for the scan runner: tree walk, limits, bundles, entry points."""
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -118,7 +119,14 @@ def test_minified_bundle_by_long_line_skipped(tmp_path) -> None:
 def test_symlink_is_not_followed(tmp_path) -> None:
     target = _write(tmp_path, "real.py", FIXTURE_LINE)
     link = tmp_path / "link.py"
-    os.symlink(target, link)
+    try:
+        os.symlink(target, link)
+    except OSError as exc:
+        # Windows without Developer Mode or admin rights cannot create
+        # symlinks (WinError 1314); elsewhere this is a real failure.
+        if sys.platform != "win32":
+            raise
+        pytest.skip(f"cannot create symlinks here: {exc}")
     files = collect_files(tmp_path)
     assert list(files) == ["real.py"]
 

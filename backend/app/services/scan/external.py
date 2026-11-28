@@ -179,7 +179,7 @@ def _run(
             shell=False,
             env=env,
         )
-        return proc.returncode, proc.stdout, proc.stderr, False
+        return proc.returncode, proc.stdout or "", proc.stderr or "", False
     except subprocess.TimeoutExpired:
         return None, "", "timed out", True
     except OSError as exc:
@@ -384,36 +384,82 @@ def _find_dep_line(manifest_file: Path, pkg_name: str) -> int | None:
     return None
 
 
+# Root-level lockfiles osv-scanner v2 reads with `-L`, mapped to the
+# manifest the user edits (where a direct dependency's line is looked up).
+# A dependency absent from that manifest is transitive and is skipped.
+# package.json is not a lockfile: osv-scanner needs the npm/yarn/pnpm lock.
+OSV_LOCKFILES: dict[str, str] = {
+    "requirements.txt": "requirements.txt",
+    "Pipfile.lock": "Pipfile",
+    "poetry.lock": "pyproject.toml",
+    "package-lock.json": "package.json",
+    "yarn.lock": "package.json",
+    "pnpm-lock.yaml": "package.json",
+}
+# osv-scanner exit codes: 0 no vulnerabilities, 1 vulnerabilities found.
+# Anything else (127 general error, 128 no packages found, ...) means the
+# scan did not produce a result.
+OSV_OK_EXIT_CODES = {0, 1}
+
+
+def _osv_command(binary: str, lockfiles: list[Path]) -> list[str]:
+    """osv-scanner v2 CLI: `scan source --format json -L <lockfile> ...`."""
+    command = [binary, "scan", "source", "--format", "json"]
+    for lockfile in lockfiles:
+        command += ["-L", str(lockfile)]
+    return command
+
+
 def _cve_findings_osv(tree: Path, tools_dir: Path | None) -> tuple[list[Finding], str | None]:
-    """Run osv-scanner on requirements.txt / package.json."""
+    """Run osv-scanner v2 on the root-level lockfiles (see OSV_LOCKFILES).
+
+    Empty, unreadable or unexpected output, or an unexpected exit code, is
+    a skip with a reason (so the pip-audit fallback runs), never a silent
+    "used with no findings".
+    """
     binary = find_tool("osv-scanner", tools_dir)
     if binary is None:
         return [], "osv-scanner is not installed"
-    targets = [str(p) for p in (tree / "requirements.txt", tree / "package.json") if p.is_file()]
-    if not targets:
-        return [], "no requirements.txt or package.json found"
-    code, out, err, timed_out = _run(
-        [binary, "--format", "json", *targets],
-        timeout=CVE_TIMEOUT,
-    )
+    lockfiles = [
+        tree / name
+        for name in OSV_LOCKFILES
+        if (tree / name).is_file() and not (tree / name).is_symlink()
+    ]
+    if not lockfiles:
+        return [], "no supported lockfile found (" + ", ".join(OSV_LOCKFILES) + ")"
+    code, out, err, timed_out = _run(_osv_command(binary, lockfiles), timeout=CVE_TIMEOUT)
     if timed_out:
         return [], "osv-scanner timed out"
     if code is None:
         return [], f"osv-scanner could not run: {err[:200]}"
-    # osv-scanner exits 1 when vulnerabilities are found.
+    if code not in OSV_OK_EXIT_CODES:
+        detail = mask_text(err.strip())[:200]
+        reason = f"osv-scanner failed with exit code {code}"
+        return [], f"{reason}: {detail}" if detail else reason
+    if not out.strip():
+        return [], "osv-scanner returned no output"
     try:
-        data = json.loads(out) if out.strip() else {}
+        data = json.loads(out)
     except ValueError:
         return [], "osv-scanner returned output that could not be read"
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        return [], "osv-scanner returned output in an unexpected format"
+    if code == 1 and not data["results"]:
+        return [], "osv-scanner reported vulnerabilities but returned no results"
     findings: list[Finding] = []
     seen: set[tuple] = set()
-    for result in data.get("results", []):
-        source_path = result.get("source", {}).get("path", "")
+    for result in data["results"]:
+        if not isinstance(result, dict):
+            continue
+        source_path = (result.get("source") or {}).get("path", "")
+        source_name = os.path.basename(source_path)
+        manifest_name = OSV_LOCKFILES.get(source_name, source_name or "requirements.txt")
         try:
-            rel = Path(source_path).relative_to(tree).as_posix()
-        except ValueError:
-            rel = os.path.basename(source_path) or "requirements.txt"
-        for package in result.get("packages", []):
+            source_rel = Path(source_path).resolve().relative_to(tree.resolve())
+            rel = (source_rel.parent / manifest_name).as_posix()
+        except (ValueError, OSError):
+            rel = manifest_name
+        for package in result.get("packages", []) or []:
             pkg = package.get("package", {}) or {}
             pkg_name = pkg.get("name", "")
             pkg_version = str(pkg.get("version", ""))
@@ -423,7 +469,7 @@ def _cve_findings_osv(tree: Path, tools_dir: Path | None) -> tuple[list[Finding]
                 # there is no file:line for the finding and no pin the
                 # user can bump directly. Skip it.
                 continue
-            for vuln in package.get("vulnerabilities", []):
+            for vuln in package.get("vulnerabilities", []) or []:
                 vuln_id = vuln.get("id", "")
                 key = (pkg_name, vuln_id)
                 if key in seen:

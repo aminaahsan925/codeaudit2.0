@@ -7,6 +7,7 @@ values carry an inline `gitleaks:allow` comment.
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -272,7 +273,7 @@ def test_cve_tools_skipped_without_manifests(tmp_path, fake_tools) -> None:
     fake_tools({}, installed={"osv-scanner", "pip-audit"})
     _, _, skipped = run_external_tools(tmp_path, [])
     reasons = {s.tool: s.reason for s in skipped}
-    assert reasons["osv-scanner"] == "no requirements.txt or package.json found"
+    assert reasons["osv-scanner"].startswith("no supported lockfile found")
     assert reasons["pip-audit"] == "no requirements.txt found"
 
 
@@ -326,24 +327,177 @@ def test_strip_proxy_auth() -> None:
     assert strip("") is None
 
 
+# Vars a child runtime adds to its own environment when they are missing.
+# Git for Windows' `env.exe` (MSYS2 runtime) sets TERM itself even when the
+# parent passes no TERM at all; it is not inherited from our env.
+_RUNTIME_INJECTED_VARS = {"TERM"} if sys.platform == "win32" else set()
+
+
 def test_run_passes_minimal_env_to_real_subprocess(monkeypatch) -> None:
     """The real _run path: a child process sees only the allowlisted env.
 
     Uses the `env` binary, which prints exactly the environment it was
     given (a Python child would add LC_CTYPE itself via locale coercion).
+    The env handed to subprocess.run is checked strictly against the
+    allowlist; the child's printout may also contain vars its own runtime
+    injects (TERM under MSYS2 on Windows), and nothing else.
     """
     env_bin = shutil.which("env")
     if env_bin is None:
         pytest.skip("env binary is not available")
     monkeypatch.setenv("LAUNCHAUDIT_MARKER_SECRET", "do-not-leak")
+    monkeypatch.setenv("TERM", "launchaudit-parent-term")
+    passed_envs: list[dict[str, str]] = []
+    real_run = subprocess.run
+
+    def _spy(command, **kwargs):
+        passed_envs.append(dict(kwargs["env"]))
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(external.subprocess, "run", _spy)
     code, out, _err, timed_out = external._run([env_bin], timeout=30)
     assert not timed_out
     assert code == 0
-    child_env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     allowed = {"PATH", "HOME"} | set(external._PROXY_VARS) | set(external._NO_PROXY_VARS)
-    assert set(child_env) <= allowed
+    assert len(passed_envs) == 1
+    assert set(passed_envs[0]) <= allowed, "our env builder passes only allowlisted vars"
+    child_env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    assert set(child_env) <= allowed | _RUNTIME_INJECTED_VARS
+    # A runtime-injected TERM is the runtime's own default, never the
+    # parent's value leaking through.
+    assert child_env.get("TERM") != "launchaudit-parent-term"
     assert "PATH" in child_env and "HOME" in child_env
     assert "LAUNCHAUDIT_MARKER_SECRET" not in child_env
     for name in external._PROXY_VARS:
         if name in child_env:
             assert "@" not in child_env[name], "proxy credentials must be stripped"
+
+
+# --- osv-scanner v2 invocation and output handling ------------------------
+
+
+def _osv_commands(fake_run: _FakeRun) -> list[list[str]]:
+    return [c for c in fake_run.commands if Path(c[0]).name == "osv-scanner"]
+
+
+def test_osv_scanner_uses_v2_scan_source_with_lockfiles(tmp_path, fake_tools) -> None:
+    (tmp_path / "requirements.txt").write_text("jinja2==3.1.5\n")
+    (tmp_path / "package-lock.json").write_text("{}\n")
+    (tmp_path / "package.json").write_text("{}\n")
+    fake_run = fake_tools(
+        {"osv-scanner": _completed(json.dumps({"results": []}))},
+        installed={"osv-scanner"},
+    )
+    _, tools_used, _ = run_external_tools(tmp_path, [])
+    commands = _osv_commands(fake_run)
+    assert commands == [
+        [
+            "/fake/osv-scanner",
+            "scan",
+            "source",
+            "--format",
+            "json",
+            "-L",
+            str(tmp_path / "requirements.txt"),
+            "-L",
+            str(tmp_path / "package-lock.json"),
+        ]
+    ]
+    # package.json is a manifest, not a lockfile: never passed to -L.
+    assert str(tmp_path / "package.json") not in commands[0]
+    assert "osv-scanner" in tools_used
+
+
+def test_osv_npm_lockfile_findings_point_at_package_json(tmp_path, fake_tools) -> None:
+    (tmp_path / "package-lock.json").write_text("{}\n")
+    (tmp_path / "package.json").write_text(
+        '{\n  "dependencies": {\n    "lodash": "4.17.20"\n  }\n}\n'
+    )
+    payload = {
+        "results": [
+            {
+                "source": {"path": str(tmp_path / "package-lock.json"), "type": "lockfile"},
+                "packages": [
+                    {
+                        "package": {"name": "lodash", "version": "4.17.20", "ecosystem": "npm"},
+                        "vulnerabilities": [{"id": "GHSA-aaaa-bbbb-cccc"}],
+                    }
+                ],
+            }
+        ]
+    }
+    fake_tools(
+        {"osv-scanner": _completed(json.dumps(payload), returncode=1)},
+        installed={"osv-scanner"},
+    )
+    findings, _, _ = run_external_tools(tmp_path, [])
+    assert [(f.rule_id, f.file, f.start_line) for f in findings] == [("CVE_DEP", "package.json", 3)]
+
+
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "reason"),
+    [
+        ("", 0, "osv-scanner returned no output"),
+        ("   \n", 1, "osv-scanner returned no output"),
+        ("not json", 0, "osv-scanner returned output that could not be read"),
+        ("[]", 0, "osv-scanner returned output in an unexpected format"),
+        ('{"errors": []}', 0, "osv-scanner returned output in an unexpected format"),
+        (
+            '{"results": []}',
+            1,
+            "osv-scanner reported vulnerabilities but returned no results",
+        ),
+        ("", 127, "osv-scanner failed with exit code 127"),
+        ("", 128, "osv-scanner failed with exit code 128"),
+    ],
+)
+def test_osv_bad_output_is_skipped_not_used(
+    tmp_path, fake_tools, stdout: str, returncode: int, reason: str
+) -> None:
+    (tmp_path / "requirements.txt").write_text("jinja2==3.1.5\n")
+    fake_tools(
+        {
+            "osv-scanner": _completed(stdout, returncode=returncode),
+            "pip-audit": _completed(json.dumps({"dependencies": []})),
+        },
+        installed={"osv-scanner", "pip-audit"},
+    )
+    _, tools_used, skipped = run_external_tools(tmp_path, [])
+    reasons = {s.tool: s.reason for s in skipped}
+    assert reasons["osv-scanner"].startswith(reason)
+    assert "osv-scanner" not in tools_used
+    # The pip-audit fallback runs instead.
+    assert "pip-audit" in tools_used
+
+
+def test_osv_failure_reason_includes_masked_stderr(tmp_path, fake_tools) -> None:
+    (tmp_path / "requirements.txt").write_text("jinja2==3.1.5\n")
+    leaked = "sk_live_" + "abcdefgh12345678"
+    fake_tools(
+        {
+            "osv-scanner": subprocess.CompletedProcess(
+                args=[], returncode=127, stdout="", stderr=f"unknown flag --bogus {leaked}"
+            )
+        },
+        installed={"osv-scanner"},
+    )
+    _, _, skipped = run_external_tools(tmp_path, [])
+    reason = {s.tool: s.reason for s in skipped}["osv-scanner"]
+    assert reason.startswith("osv-scanner failed with exit code 127: unknown flag --bogus")
+    assert leaked not in reason
+
+
+def test_osv_lockfile_symlink_is_ignored(tmp_path, fake_tools) -> None:
+    real = tmp_path / "elsewhere.txt"
+    real.write_text("jinja2==3.1.5\n")
+    try:
+        (tmp_path / "requirements.txt").symlink_to(real)
+    except OSError as exc:
+        if sys.platform != "win32":
+            raise
+        pytest.skip(f"cannot create symlinks here: {exc}")
+    fake_tools({}, installed={"osv-scanner"})
+    _, _, skipped = run_external_tools(tmp_path, [])
+    assert {s.tool: s.reason for s in skipped}["osv-scanner"].startswith(
+        "no supported lockfile found"
+    )

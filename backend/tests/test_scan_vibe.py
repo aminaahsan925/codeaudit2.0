@@ -17,8 +17,16 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _vibe_findings(root: Path) -> list[Finding]:
-    outcome = run_code_scan(root, run_external=False)
-    return [f for f in outcome.findings if f.engine.value == "vibe"]
+    """Raw vibe rule output (no excludes, no inline-marker suppression)."""
+    return scan_vibe_files(collect_files(root, exclude_patterns=[]))
+
+
+def test_full_scan_honours_gitleaks_allow_in_vibe_app() -> None:
+    # .env.local line 1 carries `# gitleaks:allow`: the full scan drops it.
+    outcome = run_code_scan(FIXTURES / "vibe_app", run_external=False)
+    found = {(f.rule_id, f.file, f.start_line) for f in outcome.findings}
+    assert ("SECRET_IN_PUBLIC_VAR", ".env.local", 1) not in found
+    assert ("FIREBASE_OPEN_RULES", "firestore.rules", 5) in found
 
 
 def _found(root: Path) -> set[tuple[str, str, int]]:
