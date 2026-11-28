@@ -86,4 +86,18 @@ describe("serverEnv (BACKEND_URL)", () => {
       parseServerEnv({ NODE_ENV: "test", BACKEND_URL: "https://x.example.com/" }),
     ).toEqual({ BACKEND_URL: "https://x.example.com" });
   });
+
+  it("parseServerEnv falls back to the old NEXT_PUBLIC_API_BASE_URL name", async () => {
+    const { parseServerEnv } = await loadEnv();
+    expect(
+      parseServerEnv({ NODE_ENV: "production", NEXT_PUBLIC_API_BASE_URL: "https://api.example.com" }),
+    ).toEqual({ BACKEND_URL: "https://api.example.com" });
+    expect(
+      parseServerEnv({
+        NODE_ENV: "production",
+        BACKEND_URL: "https://new.example.com",
+        NEXT_PUBLIC_API_BASE_URL: "https://old.example.com",
+      }),
+    ).toEqual({ BACKEND_URL: "https://new.example.com" });
+  });
 });

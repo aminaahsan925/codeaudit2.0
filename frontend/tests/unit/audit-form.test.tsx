@@ -195,15 +195,20 @@ describe("AuditForm", () => {
     await user.click(screen.getByRole("button", { name: "Next" }));
 
     await waitFor(() => expect(stepHeading(/Your live site/)).toHaveFocus());
-    expect(screen.getByLabelText("Live site URL")).toBeVisible();
+    // The step fades in, so wait until it is fully shown.
+    await waitFor(() => expect(screen.getByLabelText("Live site URL")).toBeVisible());
     // The token comes from the server; there is nothing to type or invent.
     expect(screen.queryByLabelText(/verification token/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Create one/ })).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "What is Domain verification?" }),
-    ).toBeVisible();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "What is Domain verification?" }),
+      ).toBeVisible(),
+    );
     const steps = screen.getByRole("list", { name: "Audit steps" });
-    expect(within(steps).getByRole("button", { name: /Code\s*Done/ })).toBeVisible();
+    await waitFor(() =>
+      expect(within(steps).getByRole("button", { name: /Code\s*Done/ })).toBeVisible(),
+    );
 
     await user.click(screen.getByRole("button", { name: "Back" }));
     await waitFor(() => expect(stepHeading(/Your code/)).toHaveFocus());

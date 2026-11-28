@@ -82,7 +82,11 @@ export function parseEnv(raw: Record<string, string | undefined>): Env {
 
 export function parseServerEnv(raw: Record<string, string | undefined>): ServerEnv {
   const nodeEnv = parseNodeEnv(raw.NODE_ENV);
-  const rawBackendUrl = blankToUndefined(raw.BACKEND_URL);
+  // NEXT_PUBLIC_API_BASE_URL is the old name for the same API origin. It is
+  // accepted as a fallback so existing deploys keep building until
+  // BACKEND_URL is set; the value is only used server-side for the rewrite.
+  const rawBackendUrl =
+    blankToUndefined(raw.BACKEND_URL) ?? blankToUndefined(raw.NEXT_PUBLIC_API_BASE_URL);
   if (rawBackendUrl === undefined && nodeEnv === "production") {
     throw new EnvError(
       "Invalid environment: BACKEND_URL is required in production " +
@@ -115,5 +119,6 @@ export function serverEnv(): ServerEnv {
   return parseServerEnv({
     NODE_ENV: process.env.NODE_ENV,
     BACKEND_URL: process.env.BACKEND_URL,
+    NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL,
   });
 }
