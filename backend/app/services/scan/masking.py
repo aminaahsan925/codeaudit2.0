@@ -69,8 +69,21 @@ def mask_secret(value: str) -> str:
     return value[:4] + "****"
 
 
+# A whole value that only reads another variable: ${NAME}, ${NAME:-x},
+# ${NAME:?message} (shell, Docker Compose) or $NAME.
+INTERPOLATION_RE = re.compile(
+    r"\$\{[A-Za-z_][A-Za-z0-9_]*(?:[:?+=-][^}]*)?\}"
+    r"|\$[A-Za-z_][A-Za-z0-9_]*"
+)
+
+
 def is_placeholder(value: str) -> bool:
     """True when a value is a placeholder, not a real secret."""
+    bare = value.strip().strip("\"'")
+    # A value that starts with ${...} reads the environment; bare-value
+    # regexes stop at the first space, so `${NAME:?Set it}` arrives cut short.
+    if INTERPOLATION_RE.fullmatch(bare) or bare.startswith("${"):
+        return True
     lowered = value.strip().lower()
     if lowered in PLACEHOLDER_EXACT:
         return True

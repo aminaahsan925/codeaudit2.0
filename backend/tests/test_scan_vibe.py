@@ -139,3 +139,29 @@ def test_collect_files_includes_rule_files(filename: str) -> None:
     # The runner must collect .rules/.json files or vibe rule 4 never runs.
     files = collect_files(FIXTURES / "vibe_app")
     assert any(name.endswith(filename) for name in files)
+
+
+def test_browser_rules_skip_server_code_in_app_folders() -> None:
+    # Python under backend/app/ is server code, even though the folder is "app".
+    files = {
+        "backend/app/services/ai/review.py": [
+            'URL = "https://generativelanguage.googleapis.com/v1beta/models"',
+            'KEY_NAME = "GEMINI_API_KEY"',
+            'SERVICE_KEY_RE = re.compile(r"SUPABASE_SERVICE_ROLE_KEY|service_role")',
+        ],
+        "app/api/chat/route.ts": ['await fetch("https://api.openai.com/v1/chat/completions")'],
+        "server/llm.ts": ["const key = process.env.OPENAI_API_KEY;"],
+    }
+    assert scan_vibe_files(files) == []
+
+
+def test_browser_rules_still_flag_client_code() -> None:
+    files = {"app/chat/page.tsx": ['await fetch("https://api.openai.com/v1/chat/completions")']}
+    assert [f.rule_id for f in scan_vibe_files(files)] == ["LLM_KEY_FROM_BROWSER"]
+
+
+def test_public_var_with_plain_url_not_flagged() -> None:
+    files = {"frontend/next.config.ts": ['NEXT_PUBLIC_API_BASE_URL: "http://localhost:8000",']}
+    assert scan_vibe_files(files) == []
+    files = {".env.local": ["NEXT_PUBLIC_SITE_URL=https://app.example-production.com/path1234"]}
+    assert scan_vibe_files(files) == []

@@ -397,3 +397,15 @@ def test_demo_fixed_replica_only_cors() -> None:
     assert [(f.rule_id, f.severity.value) for f in outcome.findings] == [
         ("CORS_WILDCARD", "medium")
     ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}\n",
+        "      DB_PASSWORD: ${DB_PASSWORD:-changeme-in-env}\n",
+        "API_SECRET_TOKEN=$API_SECRET_TOKEN_FROM_CI\n",
+    ],
+)
+def test_secret_rules_skip_environment_interpolation(line: str) -> None:
+    assert _scan(line, "docker-compose.yml") == []
