@@ -8,6 +8,27 @@ Signed-in callers are keyed by user id (`user:<id>`), so people sharing a
 network each get their own limit; only true guests fall back to the
 client IP (`ip:<address>`).
 
+Guest client IP behind proxies: uvicorn runs without `--proxy-headers`, so
+`request.client.host` is always the raw TCP peer (the nearest proxy). The
+real client IP is read here from `X-Forwarded-For`. Every proxy appends the
+address it received the connection from, so only the rightmost entries are
+trustworthy; anything to the left of them was sent by the client and can be
+spoofed. With `settings.trusted_proxy_hops = N` we take the entry N
+positions from the right (N=1: the last entry). With N=0, or a header with
+fewer than N entries, or an entry that is not an IP address, we fall back to
+the raw peer.
+
+Recommended for the deployed path (browser -> Vercel rewrite -> Azure
+Container Apps ingress -> uvicorn): TRUSTED_PROXY_HOPS=2. Vercel overwrites
+`X-Forwarded-For` with the client IP it sees (dropping whatever the browser
+sent) and forwards it on the rewrite; the Azure ingress (Envoy) then appends
+its peer, which is Vercel's egress IP. uvicorn therefore sees
+`<client>, <vercel egress>`: hops=1 would key every guest by a shared Vercel
+IP, hops=2 picks the real client. Caveat: hops=2 assumes all traffic comes
+through Vercel. A caller hitting the Azure ingress directly controls the
+second-from-right entry, so restrict ingress to Vercel or use hops=1 when
+the API is called directly.
+
 Counters live in the `rate_limit_counters` table, incremented with one
 atomic upsert per attempt, so limits survive restarts and are shared by
 every server instance using the same database. Windows are fixed: a
@@ -18,6 +39,7 @@ in-memory limiter.
 
 from __future__ import annotations
 
+import ipaddress
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -120,6 +142,29 @@ def _user_id_from_request(request: Request, settings: Settings) -> UUID | None:
     return claims.user_id if claims is not None else None
 
 
+def client_ip(request: Request, trusted_proxy_hops: int) -> str:
+    """The guest's IP: the `X-Forwarded-For` entry `trusted_proxy_hops`
+    positions from the right, else the raw TCP peer.
+
+    Only the rightmost entries were appended by our own proxies; leftmost
+    entries are client-controlled, so they are never used. See the module
+    docstring for the recommended hop count in production.
+    """
+    peer = request.client.host if request.client is not None else "unknown"
+    if trusted_proxy_hops <= 0:
+        return peer
+    # Repeated headers are equivalent to one comma-joined header (RFC 9110).
+    raw = ",".join(request.headers.getlist("x-forwarded-for"))
+    entries = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    if len(entries) < trusted_proxy_hops:
+        return peer
+    candidate = entries[-trusted_proxy_hops]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return peer
+
+
 def rate_limit_key(
     request: Request,
     settings: Settings,
@@ -135,8 +180,7 @@ def rate_limit_key(
         return f"user:{user_id}"
     if principal is not None and credentials is not None:
         return f"token:{credentials.credentials}"
-    host = request.client.host if request.client is not None else "unknown"
-    return f"ip:{host}"
+    return f"ip:{client_ip(request, settings.trusted_proxy_hops)}"
 
 
 def enforce_audit_rate_limit(
