@@ -327,6 +327,18 @@ A second review found five more issues, fixed on `feat/security-hardening`:
   is resolved once, every address must be public, and the connection goes
   to that checked address with the original Host header and TLS SNI;
   redirects are checked again.
+- **Spoofable client IP for guest rate limits** (2026-11-29): with
+  `TRUSTED_PROXY_HOPS=2` (Vercel, then Azure ingress), a client that calls
+  the Azure ingress directly can forge `X-Forwarded-For` and get a fresh
+  guest bucket. The ingress has to stay public because Vercel has no fixed
+  egress IPs. Fix before an open launch: have the Next proxy add a secret
+  header and trust `X-Forwarded-For` only when it matches.
+- **Guest domain tokens are shared per host** (2026-11-29): once a site
+  owner verifies as a guest, any guest can run live checks on that host
+  while the file stays up. Requiring sign-in for live checks closes it.
+- **Sign-out does not revoke the session server-side** (2026-11-29):
+  sessions are 30-day signed tokens, so a stolen cookie stays valid after
+  sign-out. A per-user session version checked on every request fixes it.
 - **Guest runs are public by run id**: anyone who learns a guest run id
   can read it, rerun it and flip its finding statuses. Owned runs now
   check the owner (see Security hardening above); guest runs have no

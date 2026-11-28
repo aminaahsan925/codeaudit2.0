@@ -20,8 +20,9 @@ jobs:
       run:
         working-directory: frontend
     env:
-      # Public API origin; required by production builds (not a secret).
-      NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
+      # Server-side target of the /api/* rewrite; required by production
+      # builds (not a secret). The browser only ever calls same-origin /api.
+      BACKEND_URL: http://localhost:8000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
