@@ -1,8 +1,9 @@
-"""User sign-in: link a Google profile to an account, or fetch the demo user."""
+"""User sign-in: link a Google profile to an account, or create a demo user."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Final
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
@@ -11,8 +12,8 @@ from app.repositories.users import UserRepository
 from app.schemas.user import User
 from app.services.auth.google import GoogleProfile
 
-DEMO_USER_EMAIL = "demo@launchaudit.local"
-DEMO_USER_NAME = "Demo User"
+DEMO_EMAIL_DOMAIN: Final = "demo.launchaudit.local"
+DEMO_USER_NAME: Final = "Demo user"
 
 
 def upsert_google_user(session: Session, profile: GoogleProfile) -> User:
@@ -37,13 +38,18 @@ def upsert_google_user(session: Session, profile: GoogleProfile) -> User:
     )
 
 
-def get_or_create_demo_user(session: Session) -> User:
-    """The single local demo account, created on first demo sign-in."""
-    return UserRepository(session).get_or_create_demo_user(
+def create_demo_user(session: Session) -> User:
+    """A brand-new demo account, so demo visitors never share runs.
+
+    The email is a unique, non-routable placeholder on a reserved local
+    domain. The caller owns the transaction.
+    """
+    user_id = uuid4()
+    return UserRepository(session).create(
         User(
-            id=uuid4(),
+            id=user_id,
             google_sub=None,
-            email=DEMO_USER_EMAIL,
+            email=f"demo-{user_id.hex}@{DEMO_EMAIL_DOMAIN}",
             name=DEMO_USER_NAME,
             picture_url=None,
             is_demo=True,

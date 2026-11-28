@@ -129,31 +129,3 @@ class UserRepository(BaseRepository[UserModel]):
         )
         model = self.session.execute(stmt).scalar_one()
         return _model_to_schema(model)
-
-    def get_or_create_demo_user(self, user: User) -> User:
-        """Insert the single demo account, or return it if it already exists.
-
-        INSERT ... ON CONFLICT DO NOTHING on `email`, so two demo sign-ins
-        racing each other create exactly one row.
-        """
-        stmt = (
-            _dialect_insert(self.session)(UserModel)
-            .values(
-                id=user.id,
-                google_sub=None,
-                email=user.email,
-                name=user.name,
-                picture_url=user.picture_url,
-                is_demo=True,
-                created_at=user.created_at,
-            )
-            .on_conflict_do_nothing(index_elements=["email"])
-            .returning(UserModel)
-        )
-        model = self.session.execute(stmt).scalar_one_or_none()
-        if model is not None:
-            return _model_to_schema(model)
-        existing = self.get_by_email(user.email)
-        if existing is None:  # pragma: no cover - the row cannot vanish here
-            raise RuntimeError("demo user vanished after a conflicting insert")
-        return existing

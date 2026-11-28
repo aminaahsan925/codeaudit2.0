@@ -231,9 +231,11 @@ def mask_secret(value: str | None, *, visible: int = 4) -> str:
 class Principal:
     """Identity attached to an authenticated request.
 
-    `subject` is the owner key for audit runs: the user's email for a session
-    sign-in, `"dev"` for the development token stub. The user fields are only
-    set for session sign-ins.
+    `subject` is the owner key for audit runs: the user's id (a UUID string)
+    for a session sign-in, `"dev"` for the development token stub. It is
+    never the email, so a changed Google email or a reused demo address can
+    never hand one user's runs to another. The user fields are only set for
+    session sign-ins.
     """
 
     subject: str
@@ -257,49 +259,141 @@ def verify_bearer_token(provided: str | None, expected: SecretStr | None) -> boo
     return hmac.compare_digest(provided.encode("utf-8"), expected_value.encode("utf-8"))
 
 
-# ----------------------------------------------------------------- session tokens
+def constant_time_equals(left: str | None, right: str | None) -> bool:
+    """True when both values are present, non-empty and equal (constant time)."""
+    if not left or not right:
+        return False
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+# ----------------------------------------------------------------- session cookies
+#
+# The browser reaches the API through the frontend's own origin (a Next.js
+# rewrite proxies /api/*), so every cookie here is first-party: SameSite=Lax
+# works in every browser, including those that block third-party cookies.
+# Cookies are host-only (no Domain attribute) and Secure in production.
 
 SESSION_ISSUER: Final = "launchaudit"
 SESSION_TOKEN_EXPIRY_DAYS: Final = 30
+SESSION_MAX_AGE_SECONDS: Final = SESSION_TOKEN_EXPIRY_DAYS * 24 * 3600
 SESSION_COOKIE_NAME: Final = "launchaudit_session"
+CSRF_COOKIE_NAME: Final = "launchaudit_csrf"
+CSRF_HEADER_NAME: Final = "X-CSRF-Token"
+OAUTH_COOKIE_NAME: Final = "launchaudit_oauth"
+OAUTH_COOKIE_PATH: Final = "/api/auth/google"
 OAUTH_STATE_EXPIRY_MINUTES: Final = 10
-_OAUTH_STATE_PURPOSE: Final = "oauth-state"
+_OAUTH_FLOW_PURPOSE: Final = "oauth-flow"
+_CSRF_TOKEN_BYTES: Final = 32
+_CSRF_TOKEN_MAX_LENGTH: Final = 128
 
 
 def session_cookie_attributes(*, production: bool) -> dict[str, object]:
     """Attributes for the session cookie.
 
     HttpOnly, so JavaScript can never read the token: an XSS anywhere in the
-    app cannot steal the session. SameSite=Lax in development and test, where
-    the frontend and the API are same-site (localhost). SameSite=None in
-    production, where the frontend (Vercel) and the API (Render) are
-    cross-site and the cookie must travel with fetch calls, which also
-    requires Secure.
+    app cannot steal the session. SameSite=Lax because the browser talks to
+    the API same-origin through the frontend proxy; Lax also keeps the cookie
+    off cross-site POSTs. Secure in production; plain http is allowed only
+    outside production so local development works. No Domain attribute, so
+    the cookie is host-only.
     """
     return {
         "key": SESSION_COOKIE_NAME,
         "httponly": True,
-        "samesite": "none" if production else "lax",
+        "samesite": "lax",
         "secure": production,
         "path": "/",
-        "max_age": SESSION_TOKEN_EXPIRY_DAYS * 24 * 3600,
+        "max_age": SESSION_MAX_AGE_SECONDS,
     }
+
+
+def csrf_cookie_attributes(*, production: bool) -> dict[str, object]:
+    """Attributes for the CSRF double-submit cookie.
+
+    Deliberately NOT HttpOnly: the frontend reads it and echoes it in the
+    `X-CSRF-Token` header. It is not a credential on its own; a cross-site
+    page can neither read it nor set the header.
+    """
+    return {
+        "key": CSRF_COOKIE_NAME,
+        "httponly": False,
+        "samesite": "lax",
+        "secure": production,
+        "path": "/",
+        "max_age": SESSION_MAX_AGE_SECONDS,
+    }
+
+
+def oauth_cookie_attributes(*, production: bool) -> dict[str, object]:
+    """Attributes for the short-lived Google sign-in flow cookie.
+
+    SameSite=Lax so it comes back on Google's top-level redirect to the
+    callback; scoped to the Google auth paths so no other request carries it.
+    """
+    return {
+        "key": OAUTH_COOKIE_NAME,
+        "httponly": True,
+        "samesite": "lax",
+        "secure": production,
+        "path": OAUTH_COOKIE_PATH,
+        "max_age": OAUTH_STATE_EXPIRY_MINUTES * 60,
+    }
+
+
+def _delete_cookie(response: Response, attributes: dict[str, object]) -> None:
+    """Expire a cookie. Path, SameSite and Secure must match the cookie set."""
+    response.delete_cookie(
+        key=str(attributes["key"]),
+        path=str(attributes["path"]),
+        samesite=attributes["samesite"],  # type: ignore[arg-type]
+        secure=bool(attributes["secure"]),
+        httponly=bool(attributes["httponly"]),
+    )
 
 
 def set_session_cookie(response: Response, token: str, *, production: bool) -> None:
     """Attach the session token as an HttpOnly cookie on a response."""
-    response.set_cookie(value=token, **session_cookie_attributes(production=production))
+    response.set_cookie(value=token, **session_cookie_attributes(production=production))  # type: ignore[arg-type]
 
 
 def clear_session_cookie(response: Response, *, production: bool) -> None:
-    """Expire the session cookie. Attributes must match the cookie set."""
-    response.delete_cookie(
-        key=SESSION_COOKIE_NAME,
-        path="/",
-        samesite="none" if production else "lax",
-        secure=production,
-        httponly=True,
-    )
+    """Expire the session cookie."""
+    _delete_cookie(response, session_cookie_attributes(production=production))
+
+
+def new_csrf_token() -> str:
+    """A fresh random CSRF token (URL-safe, 256 bits)."""
+    return secrets.token_urlsafe(_CSRF_TOKEN_BYTES)
+
+
+def is_well_formed_csrf_token(value: str | None) -> bool:
+    """True for a value that could be a token we issued (length and charset)."""
+    if not value or len(value) > _CSRF_TOKEN_MAX_LENGTH or len(value) < 32:
+        return False
+    return all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in value)
+
+
+def set_csrf_cookie(response: Response, token: str, *, production: bool) -> None:
+    """Attach the readable CSRF double-submit cookie."""
+    response.set_cookie(value=token, **csrf_cookie_attributes(production=production))  # type: ignore[arg-type]
+
+
+def clear_csrf_cookie(response: Response, *, production: bool) -> None:
+    """Expire the CSRF cookie."""
+    _delete_cookie(response, csrf_cookie_attributes(production=production))
+
+
+def set_oauth_cookie(response: Response, value: str, *, production: bool) -> None:
+    """Attach the signed Google sign-in flow cookie."""
+    response.set_cookie(value=value, **oauth_cookie_attributes(production=production))  # type: ignore[arg-type]
+
+
+def clear_oauth_cookie(response: Response, *, production: bool) -> None:
+    """Expire the Google sign-in flow cookie (it is single use)."""
+    _delete_cookie(response, oauth_cookie_attributes(production=production))
+
+
+# ----------------------------------------------------------------- session tokens
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +417,7 @@ def issue_session_token(
     demo: bool,
     expires_in_days: int = SESSION_TOKEN_EXPIRY_DAYS,
 ) -> str:
-    """Sign a session token (HS256) for a signed-in user."""
+    """Sign a session token (HS256) for a signed-in user. `sub` is the user id."""
     now = datetime.now(UTC)
     payload = {
         "iss": SESSION_ISSUER,
@@ -350,6 +444,9 @@ def verify_session_token(token: str, secret: str) -> SessionClaims | None:
         )
     except jwt.PyJWTError:
         return None
+    if payload.get("purpose") is not None:
+        # A signed OAuth flow value is not a session.
+        return None
     try:
         user_id = UUID(str(payload["sub"]))
         email = payload["email"]
@@ -371,29 +468,59 @@ def verify_session_token(token: str, secret: str) -> SessionClaims | None:
     )
 
 
-def issue_oauth_state(secret: str, *, expires_in_minutes: int = OAUTH_STATE_EXPIRY_MINUTES) -> str:
-    """Sign a short-lived OAuth `state` value (CSRF protection for the login flow)."""
+# ------------------------------------------------------------- Google sign-in flow
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthFlow:
+    """The secrets of one Google sign-in attempt.
+
+    `state` binds the callback to this browser, `code_verifier` is the PKCE
+    secret, and `nonce` binds the ID token to this attempt. All three live
+    only in a signed, HttpOnly, 10-minute cookie.
+    """
+
+    state: str
+    code_verifier: str
+    nonce: str
+
+
+def issue_oauth_flow_cookie(
+    secret: str, flow: OAuthFlow, *, expires_in_minutes: int = OAUTH_STATE_EXPIRY_MINUTES
+) -> str:
+    """Sign the flow secrets (HS256) into the short-lived flow cookie value."""
     now = datetime.now(UTC)
     payload = {
         "iss": SESSION_ISSUER,
-        "purpose": _OAUTH_STATE_PURPOSE,
-        "nonce": secrets.token_hex(16),
+        "purpose": _OAUTH_FLOW_PURPOSE,
+        "state": flow.state,
+        "cv": flow.code_verifier,
+        "nonce": flow.nonce,
         "iat": now,
         "exp": now + timedelta(minutes=expires_in_minutes),
     }
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def verify_oauth_state(state: str, secret: str) -> bool:
-    """True when `state` is a live state token we issued."""
+def read_oauth_flow_cookie(value: str | None, secret: str) -> OAuthFlow | None:
+    """The flow secrets from a cookie we signed, or None if missing, expired or forged."""
+    if not value:
+        return None
     try:
         payload = jwt.decode(
-            state,
+            value,
             secret,
             algorithms=["HS256"],
             issuer=SESSION_ISSUER,
             options={"require": ["exp", "iat", "iss"]},
         )
     except jwt.PyJWTError:
-        return False
-    return payload.get("purpose") == _OAUTH_STATE_PURPOSE
+        return None
+    if payload.get("purpose") != _OAUTH_FLOW_PURPOSE:
+        return None
+    state = payload.get("state")
+    verifier = payload.get("cv")
+    nonce = payload.get("nonce")
+    if not all(isinstance(item, str) and item for item in (state, verifier, nonce)):
+        return None
+    return OAuthFlow(state=state, code_verifier=verifier, nonce=nonce)

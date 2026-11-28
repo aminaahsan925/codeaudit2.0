@@ -1,7 +1,8 @@
 """User ORM model: one signed-in account (Google or demo).
 
 `google_sub` is the stable Google account id; it is unique when set and null
-for the local demo user. `email` is unique: one account per email address.
+for demo users. `email` is unique: one account per email address. Every demo
+sign-in creates its own demo user with a unique placeholder email.
 Conversion between ORM rows and `app.schemas.user.User` lives in
 `app.repositories.users`, never here.
 """

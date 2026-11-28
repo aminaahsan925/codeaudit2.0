@@ -1,20 +1,56 @@
-"""Auth services: Google OAuth and user sign-in."""
+"""Auth services: Google OAuth, demo sign-in and user accounts."""
 
 from app.services.auth.google import (
+    EMAIL_UNVERIFIED,
+    GOOGLE_FAILED,
+    STATE_MISMATCH,
+    EmailUnverifiedError,
     GoogleAuthError,
     GoogleProfile,
+    SigningKeyResolver,
+    StateMismatchError,
     build_authorization_url,
     exchange_code,
+    google_enabled,
+    google_jwks_client,
+    redirect_uri,
     verify_id_token,
 )
-from app.services.auth.users import get_or_create_demo_user, upsert_google_user
+from app.services.auth.sign_in import (
+    GoogleStart,
+    SignedIn,
+    SignInUnavailableError,
+    available_providers,
+    demo_login_enabled,
+    finish_google_sign_in,
+    sign_in_demo,
+    start_google_sign_in,
+)
+from app.services.auth.users import create_demo_user, upsert_google_user
 
 __all__ = [
+    "EMAIL_UNVERIFIED",
+    "GOOGLE_FAILED",
+    "STATE_MISMATCH",
+    "EmailUnverifiedError",
     "GoogleAuthError",
     "GoogleProfile",
+    "GoogleStart",
+    "SignInUnavailableError",
+    "SignedIn",
+    "SigningKeyResolver",
+    "StateMismatchError",
+    "available_providers",
     "build_authorization_url",
+    "create_demo_user",
+    "demo_login_enabled",
     "exchange_code",
-    "get_or_create_demo_user",
+    "finish_google_sign_in",
+    "google_enabled",
+    "google_jwks_client",
+    "redirect_uri",
+    "sign_in_demo",
+    "start_google_sign_in",
     "upsert_google_user",
     "verify_id_token",
 ]
