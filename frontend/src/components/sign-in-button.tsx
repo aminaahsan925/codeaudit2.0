@@ -100,8 +100,8 @@ export function SignInButton({ next = DEFAULT_SIGNED_IN_PATH }: { next?: string 
             {demoLogin.isPending ? "Signing in..." : "Demo sign-in"}
           </Button>
           <p className="text-sm text-muted-foreground">
-            Demo sign-in uses one shared demo account, not your own. Anyone using
-            the demo can see audits saved there.
+            Demo sign-in creates a new temporary account each time. Audits you
+            run are saved to it until you sign out.
           </p>
         </>
       ) : null}

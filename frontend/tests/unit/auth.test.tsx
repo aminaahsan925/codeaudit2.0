@@ -126,7 +126,7 @@ describe("SignInButton", () => {
     stubGuest({ google: false, demo: true });
     renderWithQueryClient(<SignInButton />);
     expect(await screen.findByRole("button", { name: "Demo sign-in" })).toBeEnabled();
-    expect(screen.getByText(/one shared demo account, not your own/)).toBeInTheDocument();
+    expect(screen.getByText(/creates a new temporary account each time/)).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Continue with Google" })).not.toBeInTheDocument();
   });
 
