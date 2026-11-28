@@ -10,7 +10,16 @@ import type { Finding } from "@/lib/api";
 const STAGGER_CAP = 8;
 
 /** The fix-first list. The first rows enter one after another. */
-export function FindingsList({ findings, runId }: { findings: Finding[]; runId: string }) {
+export function FindingsList({
+  findings,
+  runId,
+  artifactToken = null,
+}: {
+  findings: Finding[];
+  runId: string;
+  /** Share token for screenshot URLs on the shared report. */
+  artifactToken?: string | null;
+}) {
   return (
     <m.ol
       initial="hidden"
@@ -24,6 +33,7 @@ export function FindingsList({ findings, runId }: { findings: Finding[]; runId: 
           finding={finding}
           index={index + 1}
           runId={runId}
+          artifactToken={artifactToken}
           variants={index < STAGGER_CAP ? rowIn : undefined}
         />
       ))}

@@ -1,6 +1,6 @@
 "use client";
 
-import { CircleCheck, OctagonX, TriangleAlert } from "lucide-react";
+import { CircleCheck, Info, OctagonX, TriangleAlert } from "lucide-react";
 import * as m from "motion/react-m";
 
 import { InfoTip } from "@/components/ui/info-tip";
@@ -8,7 +8,15 @@ import { popIn } from "@/components/ui/motion";
 import { ScoreRing } from "@/components/ui/score-ring";
 import { SeverityDonut } from "@/components/ui/severity-donut";
 import { TERMS, VERDICT_PLAIN } from "@/lib/glossary";
-import { formatRiskScore, scoreChangeLabel, VERDICT_LABEL, type Severity, type Verdict } from "@/lib/report";
+import {
+  CODE_ONLY_VERDICT_NOTE,
+  excludedFromScoreNote,
+  formatRiskScore,
+  scoreChangeLabel,
+  VERDICT_LABEL,
+  type Severity,
+  type Verdict,
+} from "@/lib/report";
 import { cn } from "@/lib/utils";
 
 const TINT: Record<Verdict, string> = {
@@ -81,6 +89,13 @@ function TrafficLight({ verdict }: { verdict: Verdict }) {
  * The left column of the report: the verdict as a traffic light with one
  * plain sentence, the risk score ring, open problems by severity, and the
  * before and after when this run reran an earlier one.
+ *
+ * Under the verdict: the server's `verdictReason` when the verdict is
+ * stricter than the score (for example capped at Fix first because the live
+ * site was not checked); otherwise, when the live site was not checked, a
+ * plain "based on the code only" note, so the verdict never reads as a
+ * verdict on the live site. Under the score: how many findings were shown
+ * but left out of it (tests, fixtures, examples).
  */
 export function VerdictHero({
   verdict,
@@ -90,6 +105,9 @@ export function VerdictHero({
   previousRiskScore,
   scoreChange,
   fixedCount,
+  liveChecked = true,
+  verdictReason = null,
+  excludedFromScore = 0,
   className,
 }: {
   verdict: Verdict | null;
@@ -99,9 +117,18 @@ export function VerdictHero({
   previousRiskScore: number | null;
   scoreChange: number | null;
   fixedCount: number;
+  liveChecked?: boolean;
+  verdictReason?: string | null;
+  excludedFromScore?: number;
   className?: string;
 }) {
   const changeLabel = scoreChangeLabel(scoreChange, previousRiskScore, riskScore);
+  const verdictNote = verdictReason?.trim()
+    ? verdictReason.trim()
+    : liveChecked
+      ? null
+      : CODE_ONLY_VERDICT_NOTE;
+  const excludedNote = excludedFromScoreNote(excludedFromScore);
 
   return (
     <section
@@ -132,6 +159,15 @@ export function VerdictHero({
             <p className="mt-1.5 text-base leading-snug text-pretty text-foreground">
               {VERDICT_PLAIN[verdict]}
             </p>
+            {verdictNote ? (
+              <p
+                data-testid="verdict-note"
+                className="mt-1 flex gap-1.5 text-sm leading-snug text-pretty text-foreground/85"
+              >
+                <Info aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+                <span className="min-w-0">{verdictNote}</span>
+              </p>
+            ) : null}
           </div>
         </m.div>
       ) : (
@@ -162,6 +198,11 @@ export function VerdictHero({
               ? "0 is safest and 10 is the most at risk. It drops as you fix problems."
               : "Not scored yet."}
           </p>
+          {excludedNote ? (
+            <p data-testid="excluded-note" className="text-sm text-muted-foreground">
+              {excludedNote}
+            </p>
+          ) : null}
         </div>
       </div>
 

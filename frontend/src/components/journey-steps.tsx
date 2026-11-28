@@ -1,11 +1,13 @@
 import { CircleCheck, CircleMinus, ImageOff, OctagonX, type LucideIcon } from "lucide-react";
 
+import { ArtifactImage } from "@/components/report/artifact-image";
 import { InfoTip } from "@/components/ui/info-tip";
 import type { JourneyStepView } from "@/lib/api";
 import { resolveScreenshotUrl } from "@/lib/artifacts";
 import { TERMS } from "@/lib/glossary";
 import {
   JOURNEY_STEP_STATUS_LABEL,
+  type JourneySkippedReason,
   type JourneyStepStatus,
 } from "@/lib/report";
 import { cn } from "@/lib/utils";
@@ -41,20 +43,58 @@ function Heading({ children }: { children?: React.ReactNode }) {
   );
 }
 
+/** Why there are no screenshots, in plain words. Never implies a check that did not run. */
+function emptyReason({
+  liveUrl,
+  liveChecked,
+  journeySkippedReason,
+}: {
+  liveUrl: string | null;
+  liveChecked: boolean;
+  journeySkippedReason: JourneySkippedReason | null;
+}): string {
+  if (!liveUrl || journeySkippedReason === "no_live_url") {
+    return "This audit checked the code only. Add the live site and a journey login to an audit, and each screen of sign up, log in and checkout shows up here.";
+  }
+  if (journeySkippedReason === "domain_not_verified") {
+    return "The live site's domain was not verified, so the audit did not walk through it. Verify the domain and rerun to see each screen of sign up, log in and checkout here.";
+  }
+  if (!liveChecked) {
+    return "The live site was not checked, so the audit did not walk through it either. Screenshots of sign up, log in and checkout show up here once the live site is checked.";
+  }
+  if (journeySkippedReason === "journey_failed") {
+    return "The audit started walking through the live site but could not finish, so no screenshots were saved. Rerun the audit to try again.";
+  }
+  if (journeySkippedReason === "no_shop_signup") {
+    return "The audit checked the live site but found no sign-up page to start a journey from, so there are no screenshots.";
+  }
+  return "The audit checked the live site but did not walk through it. Add a journey login when you rerun, and each screen of sign up, log in and checkout shows up here.";
+}
+
 /**
  * The journey the audit walked through the live app (sign up, log in, add
  * to cart, check out) as a filmstrip of screenshots, each with its outcome
- * and error. Without steps it explains how to get them.
+ * and error. Without steps it explains why, from the run's coverage.
+ * `artifactToken` is the share token on the shared report, so screenshots
+ * load without a session.
  */
 export function JourneySteps({
   steps,
   runId,
   liveUrl = null,
+  liveChecked = liveUrl !== null,
+  journeySkippedReason = null,
+  artifactToken = null,
 }: {
   steps: JourneyStepView[];
   runId: string;
   /** The run's live URL, used to explain why there are no steps. */
   liveUrl?: string | null;
+  /** Whether the live checks ran; defaults to "a live URL was given". */
+  liveChecked?: boolean;
+  journeySkippedReason?: JourneySkippedReason | null;
+  /** Share token for screenshot URLs on the shared report. */
+  artifactToken?: string | null;
 }) {
   if (steps.length === 0) {
     return (
@@ -77,9 +117,7 @@ export function JourneySteps({
           <div className="flex max-w-prose flex-col gap-1">
             <h3 className="text-base">No screenshots for this audit</h3>
             <p className="text-sm text-muted-foreground">
-              {liveUrl
-                ? "The audit checked the live site but did not walk through it. Add a journey login when you rerun, and each screen of sign up, log in and checkout shows up here."
-                : "This audit checked the code only. Add the live site and a journey login to an audit, and each screen of sign up, log in and checkout shows up here."}
+              {emptyReason({ liveUrl, liveChecked, journeySkippedReason })}
             </p>
           </div>
         </div>
@@ -103,7 +141,7 @@ export function JourneySteps({
         {steps.map((step, index) => {
           const status = stepStatus(step.status);
           const Icon = STATUS_ICON[status];
-          const screenshotUrl = resolveScreenshotUrl(runId, step.screenshot_url);
+          const screenshotUrl = resolveScreenshotUrl(runId, step.screenshot_url, artifactToken);
           return (
             <li
               key={`${step.name}-${index}`}
@@ -111,23 +149,13 @@ export function JourneySteps({
             >
               <div className="relative aspect-[16/10] border-b bg-sunken">
                 {screenshotUrl ? (
-                  <a
-                    href={screenshotUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="block size-full"
-                  >
-                    {/* Plain img: the screenshot lives on the API origin, and next/image
-                        would fetch it server-side instead of from the browser. */}
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={screenshotUrl}
-                      alt={`Screenshot of the ${step.name} step`}
-                      loading="lazy"
-                      className="size-full object-cover object-top"
-                    />
-                    <span className="sr-only"> (opens full size in a new tab)</span>
-                  </a>
+                  <ArtifactImage
+                    src={screenshotUrl}
+                    alt={`Screenshot of the ${step.name} step`}
+                    linkToFull
+                    className="size-full object-cover object-top"
+                    placeholderClassName="size-full"
+                  />
                 ) : (
                   <div className="flex size-full flex-col items-center justify-center gap-1.5 text-xs text-muted-foreground">
                     <ImageOff aria-hidden="true" className="size-4" />

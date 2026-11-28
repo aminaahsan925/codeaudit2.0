@@ -46,8 +46,7 @@ describe("ReportPage", () => {
   it("renders the report for a finished run", async () => {
     stubFetch(async (req) => {
       const path = new URL(req.url).pathname;
-      if (path === `/api/runs/${RUN_ID}`) return json(makeRun());
-      if (path === `/api/reports/shared/${SHARE_TOKEN}`) return json(makeReport());
+      if (path === `/api/runs/${RUN_ID}/report`) return json(makeReport());
       return json({ error: { code: "not_found", message: "Nope." } }, 404);
     });
     renderPage(<ReportPage runId={RUN_ID} />);
@@ -86,8 +85,7 @@ describe("ReportPage", () => {
     const running = makeRun({ status: "running", progress: 30, verdict: null, risk_score: null });
     stubFetch(async (req) => {
       const path = new URL(req.url).pathname;
-      if (path === `/api/runs/${RUN_ID}`) return json(running);
-      if (path === `/api/reports/shared/${SHARE_TOKEN}`) {
+      if (path === `/api/runs/${RUN_ID}/report`) {
         return json(makeReport({ run: running, findings: [] }));
       }
       return json({ error: { code: "not_found", message: "Nope." } }, 404);
@@ -121,13 +119,18 @@ describe("ReportPage", () => {
 
 describe("SharedReportPage", () => {
   it("renders the report by token, read only", async () => {
-    stubFetch(async () => json(makeReport()));
+    stubFetch(async () => json(makeReport({ run: makeRun({ share_token: null }) })));
     renderPage(<SharedReportPage token={SHARE_TOKEN} />);
 
     await waitFor(() =>
       expect(screen.getByText("Database admin key is shipped to the browser")).toBeVisible(),
     );
     expect(screen.getByText("Shared report, read only")).toBeVisible();
+    // The response has no share token; the page's own token drives the PDF link.
+    expect(screen.getByRole("link", { name: "Download PDF" })).toHaveAttribute(
+      "href",
+      `/api/runs/${RUN_ID}/report.pdf?token=${SHARE_TOKEN}`,
+    );
     expect(screen.queryByRole("button", { name: "Rerun audit" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Run your own audit" })).toHaveAttribute(
       "href",

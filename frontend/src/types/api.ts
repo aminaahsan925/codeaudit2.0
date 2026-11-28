@@ -4,6 +4,29 @@
  */
 
 export interface paths {
+    "/api/auth/csrf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the CSRF token
+         * @description Return the CSRF token and (re)set the readable `launchaudit_csrf` cookie.
+         *
+         *     An existing well-formed token is kept, so several tabs never invalidate
+         *     each other's token.
+         */
+        get: operations["csrf_api_auth_csrf_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/demo-login": {
         parameters: {
             query?: never;
@@ -15,9 +38,8 @@ export interface paths {
         put?: never;
         /**
          * Demo sign-in (no Google account)
-         * @description Sign in as the clearly-labelled local demo user. Only available while
-         *     Google sign-in is unconfigured; disabled as soon as Google is set up.
-         *     The session token travels as an HttpOnly cookie, never in the body.
+         * @description Sign in as a brand-new, clearly-labelled demo user. Sets the session
+         *     and CSRF cookies; the session token is never in the body.
          */
         post: operations["demo_login_api_auth_demo_login_post"];
         delete?: never;
@@ -35,12 +57,12 @@ export interface paths {
         };
         /**
          * Google sign-in callback
-         * @description Finish Google sign-in: verify the state, swap the code, sign the user
-         *     in, and send the browser back to the frontend. The session token travels
-         *     as an HttpOnly cookie on the redirect, never in the URL. Every failure
-         *     (Google sent an `error`, a bad state, a failed token exchange or
-         *     verification) redirects to the frontend sign-in page with an error flag
-         *     instead of returning a JSON error to the browser.
+         * @description Finish Google sign-in and send the browser back to the frontend.
+         *
+         *     Success: session and CSRF cookies are set and the browser goes to
+         *     `{FRONTEND_URL}/auth/callback` (no token in the URL). Failure: the browser
+         *     goes to `{FRONTEND_URL}/sign-in?error=<code>`. The flow cookie is deleted
+         *     either way, so it can be used only once.
          */
         get: operations["google_callback_api_auth_google_callback_get"];
         put?: never;
@@ -60,7 +82,7 @@ export interface paths {
         };
         /**
          * Start Google sign-in
-         * @description Redirect the browser to Google's sign-in page.
+         * @description Redirect the browser to Google's sign-in page (state, PKCE S256, nonce).
          */
         get: operations["google_login_api_auth_google_login_get"];
         put?: never;
@@ -82,8 +104,8 @@ export interface paths {
         put?: never;
         /**
          * Sign out
-         * @description Sign out: expire the session cookie. The token itself is stateless,
-         *     so there is nothing else to clear server-side.
+         * @description Sign out: expire the session and CSRF cookies. The token itself is
+         *     stateless, so there is nothing else to clear server-side.
          */
         post: operations["logout_api_auth_logout_post"];
         delete?: never;
@@ -118,12 +140,45 @@ export interface paths {
         };
         /**
          * Available sign-in providers
-         * @description Which sign-in options actually work: Google when it is configured,
-         *     demo sign-in only while Google is not.
+         * @description Which sign-in options actually work in this deployment.
          */
         get: operations["providers_api_auth_providers_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/domains/verification": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Get a domain verification token for a live URL */
+        post: operations["request_verification_token_api_domains_verification_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/domains/verification/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check that the live URL's host serves its verification token */
+        post: operations["check_verification_api_domains_verification_check_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -290,6 +345,11 @@ export interface components {
         /** AuditRun */
         AuditRun: {
             /**
+             * Code Checked
+             * @default false
+             */
+            code_checked: boolean;
+            /**
              * Domain Verified
              * @default false
              */
@@ -298,6 +358,8 @@ export interface components {
             error: string | null;
             /** Finished At */
             finished_at: string | null;
+            /** Heartbeat At */
+            heartbeat_at: string | null;
             /**
              * Id
              * Format: uuid
@@ -308,10 +370,22 @@ export interface components {
              * @default false
              */
             is_guest: boolean;
+            /**
+             * Journey Ran
+             * @default false
+             */
+            journey_ran: boolean;
+            journey_skipped_reason: components["schemas"]["JourneySkippedReason"] | null;
             /** Journey Steps */
             journey_steps: {
                 [key: string]: unknown;
             }[] | null;
+            /**
+             * Live Checked
+             * @default false
+             */
+            live_checked: boolean;
+            live_skipped_reason: components["schemas"]["LiveSkippedReason"] | null;
             /** Live Url */
             live_url: string | null;
             /** Previous Run Id */
@@ -342,8 +416,6 @@ export interface components {
         AuditRunStatus: "queued" | "running" | "succeeded" | "failed" | "cancelled";
         /** Body_create_run_api_runs_post */
         Body_create_run_api_runs_post: {
-            /** Domain Token */
-            domain_token?: string | null;
             /** Journey Email */
             journey_email?: string | null;
             /** Journey Password */
@@ -363,10 +435,64 @@ export interface components {
          */
         Confidence: "high" | "medium" | "low";
         /**
+         * CsrfResponse
+         * @description The CSRF double-submit token, also set as the readable `launchaudit_csrf`
+         *     cookie. Send it back in the `X-CSRF-Token` header on POST, PUT, PATCH and
+         *     DELETE requests made while signed in.
+         */
+        CsrfResponse: {
+            /** Csrf Token */
+            csrf_token: string;
+        };
+        /**
+         * DomainVerificationRequest
+         * @description The live URL whose host should be verified. Only the host is used.
+         */
+        DomainVerificationRequest: {
+            /**
+             * Url
+             * Format: uri
+             */
+            url: string;
+        };
+        /**
+         * DomainVerificationStatus
+         * @description Result of fetching `file_url` and comparing it with the stored token.
+         */
+        DomainVerificationStatus: {
+            /** File Url */
+            file_url: string;
+            /** Host */
+            host: string;
+            /** Verified */
+            verified: boolean;
+            /** Verified At */
+            verified_at: string | null;
+        };
+        /**
+         * DomainVerificationTicket
+         * @description The token to serve and the one URL it must be served at.
+         */
+        DomainVerificationTicket: {
+            /** Expires At */
+            expires_at: string | null;
+            /** File Url */
+            file_url: string;
+            /** Host */
+            host: string;
+            /** Token */
+            token: string;
+            /**
+             * Verified
+             * @default false
+             */
+            verified: boolean;
+        };
+        /**
          * ErrorCode
          * @enum {string}
          */
-        ErrorCode: "bad_request" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "payload_too_large" | "validation_error" | "rate_limited" | "internal_error";
+        ErrorCode: "bad_request" | "unauthorized" | "forbidden" | "not_found" | "method_not_allowed" | "payload_too_large" | "validation_error" | "rate_limited" | "csrf_failed" | "artifact_missing" | "internal_error";
         /** ErrorDetail */
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
@@ -478,6 +604,12 @@ export interface components {
             url: string;
         };
         /**
+         * JourneySkippedReason
+         * @description Why the user journey did not run for a run.
+         * @enum {string}
+         */
+        JourneySkippedReason: "no_live_url" | "domain_not_verified" | "no_test_login" | "journey_failed" | "no_shop_signup";
+        /**
          * JourneyStepView
          * @description One journey step as shown on the report.
          */
@@ -492,8 +624,14 @@ export interface components {
             status: string;
         };
         /**
+         * LiveSkippedReason
+         * @description Why the live checks did not run for a run.
+         * @enum {string}
+         */
+        LiveSkippedReason: "no_live_url" | "domain_not_verified" | "live_checks_failed";
+        /**
          * LogoutResponse
-         * @description Sign-out confirmation. The backend expires the session cookie.
+         * @description Sign-out confirmation. The backend expires the session and CSRF cookies.
          */
         LogoutResponse: {
             /**
@@ -506,8 +644,9 @@ export interface components {
          * MeResponse
          * @description The authenticated principal.
          *
-         *     For a session sign-in the user fields are filled in; for the development
-         *     token stub only `subject` is set (to "dev").
+         *     For a session sign-in `subject` is the user id (the owner key of their
+         *     audit runs) and the user fields are filled in; for the development token
+         *     stub only `subject` is set (to "dev").
          */
         MeResponse: {
             /**
@@ -536,6 +675,9 @@ export interface components {
         /**
          * ProvidersResponse
          * @description Which sign-in options actually work right now.
+         *
+         *     `google`: Google sign-in is configured. `demo`: demo sign-in is enabled
+         *     (always outside production; in production only with DEMO_LOGIN_ENABLED).
          */
         ProvidersResponse: {
             /** Demo */
@@ -552,6 +694,13 @@ export interface components {
             counts: {
                 [key: string]: number;
             };
+            /** Coverage Notes */
+            coverage_notes: string[];
+            /**
+             * Excluded From Score
+             * @default 0
+             */
+            excluded_from_score: number;
             /** Findings */
             findings: components["schemas"]["Finding"][];
             /** Journey Steps */
@@ -563,6 +712,8 @@ export interface components {
             run: components["schemas"]["AuditRun"];
             /** Score Change */
             score_change: number | null;
+            /** Verdict Reason */
+            verdict_reason: string | null;
         };
         /**
          * RerunRequest
@@ -570,11 +721,10 @@ export interface components {
          *
          *     Journey credentials are never persisted: a rerun copies only the
          *     project name, repo URL and live URL from the original run, so the
-         *     caller supplies fresh credentials (and a fresh domain token) here.
+         *     caller supplies fresh credentials here. Domain verification is
+         *     server-issued and looked up per owner and host, so no token is sent.
          */
         RerunRequest: {
-            /** Domain Token */
-            domain_token?: string | null;
             /** Journey Email */
             journey_email?: string | null;
             /** Journey Password */
@@ -585,7 +735,7 @@ export interface components {
          * @description A fresh session: the user it belongs to.
          *
          *     The token itself is never in the body; the backend sets it as an
-         *     HttpOnly cookie on the response.
+         *     HttpOnly cookie on the response, together with a fresh CSRF cookie.
          */
         SessionResponse: {
             /** Demo */
@@ -657,6 +807,26 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    csrf_api_auth_csrf_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CsrfResponse"];
+                };
+            };
+        };
+    };
     demo_login_api_auth_demo_login_post: {
         parameters: {
             query?: never;
@@ -673,6 +843,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SessionResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Not Found */
@@ -762,6 +941,15 @@ export interface operations {
                     "application/json": components["schemas"]["LogoutResponse"];
                 };
             };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     me_api_auth_me_get: {
@@ -809,6 +997,108 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProvidersResponse"];
+                };
+            };
+        };
+    };
+    request_verification_token_api_domains_verification_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DomainVerificationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainVerificationTicket"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    check_verification_api_domains_verification_check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DomainVerificationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DomainVerificationStatus"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -1004,7 +1294,10 @@ export interface operations {
     };
     get_artifact_api_runs__run_id__artifacts__name__get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Share token for public access */
+                token?: string | null;
+            };
             header?: never;
             path: {
                 run_id: string;

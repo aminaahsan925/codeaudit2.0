@@ -1,6 +1,5 @@
 "use client";
 
-import { Tabs } from "@base-ui/react/tabs";
 import {
   ChevronDown,
   ShieldAlert,
@@ -10,9 +9,10 @@ import {
 } from "lucide-react";
 import type { Variants } from "motion/react";
 import * as m from "motion/react-m";
-import { useState } from "react";
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { Markdown } from "@/components/markdown";
+import { ArtifactImage } from "@/components/report/artifact-image";
 import { CodeBlock } from "@/components/report/code-block";
 import { findingLead, findingTerm } from "@/components/report/finding-copy";
 import { SeverityBadge } from "@/components/severity-badge";
@@ -188,14 +188,11 @@ function EvidenceView({
       {screenshotUrl ? (
         <div className="flex flex-col gap-1.5">
           <h4 className={subheading}>Screenshot</h4>
-          {/* Plain img: the screenshot lives on the API origin, and next/image
-              would fetch it server-side instead of from the browser. */}
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
+          <ArtifactImage
             src={screenshotUrl}
             alt="Screenshot captured during the audit"
-            loading="lazy"
             className="max-w-full rounded-xl border"
+            placeholderClassName="rounded-xl border"
           />
         </div>
       ) : null}
@@ -219,6 +216,97 @@ const TAB_LABEL: Record<ProofTab, string> = {
 };
 
 /**
+ * The proof tabs (WAI-ARIA tabs pattern). Selection is plain React state:
+ * a click or key press switches the panel in the same render, and only the
+ * selected panel is mounted, so a switch never waits on the previous
+ * panel's exit or lands on the wrong panel. Arrow keys, Home and End move
+ * focus and select; only the selected tab is in the tab order.
+ */
+function ProofTabs({
+  tabs,
+  renderPanel,
+}: {
+  tabs: ProofTab[];
+  renderPanel: (tab: ProofTab) => ReactNode;
+}) {
+  const baseId = useId();
+  const [selected, setSelected] = useState<ProofTab | null>(null);
+  const tabRefs = useRef<Partial<Record<ProofTab, HTMLButtonElement | null>>>({});
+  // Fall back to the first tab if the selection is no longer offered.
+  const active = selected !== null && tabs.includes(selected) ? selected : tabs[0]!;
+  const tabId = (tab: ProofTab) => `${baseId}-tab-${tab}`;
+  const panelId = (tab: ProofTab) => `${baseId}-panel-${tab}`;
+
+  function select(tab: ProofTab, focus: boolean) {
+    setSelected(tab);
+    if (focus) tabRefs.current[tab]?.focus();
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const index = tabs.indexOf(active);
+    let next: number | null = null;
+    if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tabs.length - 1;
+    if (next === null) return;
+    event.preventDefault();
+    select(tabs[next]!, true);
+  }
+
+  return (
+    <>
+      <div className="flex items-center gap-2 border-b px-2 sm:px-3">
+        <div
+          role="tablist"
+          aria-label="Proof for this problem"
+          aria-orientation="horizontal"
+          onKeyDown={onKeyDown}
+          className="flex min-w-0 gap-1 overflow-x-auto"
+        >
+          {tabs.map((tab) => {
+            const isActive = tab === active;
+            return (
+              <button
+                key={tab}
+                ref={(element) => {
+                  tabRefs.current[tab] = element;
+                }}
+                type="button"
+                role="tab"
+                id={tabId(tab)}
+                aria-selected={isActive}
+                aria-controls={panelId(tab)}
+                tabIndex={isActive ? 0 : -1}
+                data-active={isActive || undefined}
+                onClick={() => select(tab, false)}
+                className="relative h-11 shrink-0 rounded-md px-3 text-sm font-medium whitespace-nowrap text-muted-foreground after:absolute after:inset-x-2 after:-bottom-px after:h-0.5 after:rounded-full hover:text-foreground data-active:text-foreground data-active:after:bg-brand"
+              >
+                {TAB_LABEL[tab]}
+              </button>
+            );
+          })}
+        </div>
+        <InfoTip term={TERMS.evidence.term} className="mr-1 ml-auto">
+          {TERMS.evidence.plain}
+        </InfoTip>
+      </div>
+
+      <div
+        key={active}
+        role="tabpanel"
+        id={panelId(active)}
+        aria-labelledby={tabId(active)}
+        tabIndex={0}
+        className="px-4 py-4 outline-none focus-visible:ring-3 focus-visible:ring-ring/30 focus-visible:ring-inset sm:px-5 sm:py-5"
+      >
+        {renderPanel(active)}
+      </div>
+    </>
+  );
+}
+
+/**
  * One finding in fix-first order. The header leads with what can happen in
  * plain words, then the technical name, CWE and location. The proof
  * (evidence, trace, fix guidance, review note) opens underneath in tabs.
@@ -230,6 +318,7 @@ export function FindingCard({
   finding,
   index,
   runId,
+  artifactToken = null,
   defaultOpen = false,
   variants,
 }: {
@@ -237,6 +326,8 @@ export function FindingCard({
   /** 1-based position in the fix-first list. */
   index: number;
   runId: string;
+  /** Share token for screenshot URLs on the shared report. */
+  artifactToken?: string | null;
   defaultOpen?: boolean;
   /** Entry animation from a staggering parent list. */
   variants?: Variants;
@@ -244,7 +335,11 @@ export function FindingCard({
   const [open, setOpen] = useState(defaultOpen);
   const location = findingLocation(finding);
   const panelId = `finding-${finding.id}`;
-  const screenshotUrl = resolveScreenshotUrl(runId, finding.evidence.screenshot_url);
+  const screenshotUrl = resolveScreenshotUrl(
+    runId,
+    finding.evidence.screenshot_url,
+    artifactToken,
+  );
   const showEvidence = Boolean(finding.snippet) || hasEvidence(finding.evidence, screenshotUrl);
 
   const tabs: ProofTab[] = [];
@@ -255,6 +350,52 @@ export function FindingCard({
 
   const review = finding.ai_verdict ? REVIEW_ICON[finding.ai_verdict.verdict] : null;
   const ReviewIcon = review?.icon;
+
+  function renderPanel(tab: ProofTab): ReactNode {
+    if (tab === "evidence") {
+      return (
+        <div className="flex flex-col gap-5">
+          {finding.snippet ? (
+            <div className="flex flex-col gap-2">
+              <h4 className={subheading}>Code</h4>
+              <CodeBlock
+                code={finding.snippet}
+                startLine={finding.start_line}
+                endLine={finding.end_line}
+                severity={finding.severity}
+                caption={finding.file}
+              />
+            </div>
+          ) : null}
+          <EvidenceView evidence={finding.evidence} screenshotUrl={screenshotUrl} />
+        </div>
+      );
+    }
+    if (tab === "trace") return <TraceList trace={finding.trace} />;
+    if (tab === "fix") {
+      return finding.fix_guidance ? (
+        <Markdown text={finding.fix_guidance} className="max-w-prose" />
+      ) : null;
+    }
+    if (!finding.ai_verdict) return null;
+    return (
+      <div className="flex flex-col gap-3">
+        <h4 className={cn(subheading, "flex items-center gap-2")}>
+          {ReviewIcon ? (
+            <ReviewIcon aria-hidden="true" className={cn("size-4", review?.tone)} />
+          ) : null}
+          Review: {AI_VERDICT_LABEL[finding.ai_verdict.verdict]}
+        </h4>
+        <p className="max-w-prose text-sm">{finding.ai_verdict.reason}</p>
+        {finding.ai_verdict.quoted_code ? (
+          <blockquote className="flex flex-col gap-1.5">
+            <p className="text-xs text-muted-foreground">The reviewer quoted this code:</p>
+            <CodeBlock code={finding.ai_verdict.quoted_code} startLine={null} />
+          </blockquote>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <m.li
@@ -313,75 +454,7 @@ export function FindingCard({
           className="animate-in border-t duration-200 fade-in-0 slide-in-from-top-1"
         >
           {tabs.length > 0 ? (
-            <Tabs.Root defaultValue={tabs[0]}>
-              <div className="flex items-center gap-2 border-b px-2 sm:px-3">
-                <Tabs.List
-                  aria-label="Proof for this problem"
-                  className="flex min-w-0 gap-1 overflow-x-auto"
-                >
-                  {tabs.map((tab) => (
-                    <Tabs.Tab
-                      key={tab}
-                      value={tab}
-                      className="relative h-11 shrink-0 rounded-md px-3 text-sm font-medium whitespace-nowrap text-muted-foreground transition-colors after:absolute after:inset-x-2 after:-bottom-px after:h-0.5 after:rounded-full hover:text-foreground data-active:text-foreground data-active:after:bg-brand"
-                    >
-                      {TAB_LABEL[tab]}
-                    </Tabs.Tab>
-                  ))}
-                </Tabs.List>
-                <InfoTip term={TERMS.evidence.term} className="mr-1 ml-auto">
-                  {TERMS.evidence.plain}
-                </InfoTip>
-              </div>
-
-              <div className="px-4 py-4 sm:px-5 sm:py-5">
-                <Tabs.Panel value="evidence" className="flex flex-col gap-5 outline-none">
-                  {finding.snippet ? (
-                    <div className="flex flex-col gap-2">
-                      <h4 className={subheading}>Code</h4>
-                      <CodeBlock
-                        code={finding.snippet}
-                        startLine={finding.start_line}
-                        endLine={finding.end_line}
-                        severity={finding.severity}
-                        caption={finding.file}
-                      />
-                    </div>
-                  ) : null}
-                  <EvidenceView evidence={finding.evidence} screenshotUrl={screenshotUrl} />
-                </Tabs.Panel>
-
-                {finding.trace.length > 0 ? (
-                  <Tabs.Panel value="trace" className="outline-none">
-                    <TraceList trace={finding.trace} />
-                  </Tabs.Panel>
-                ) : null}
-
-                {finding.fix_guidance ? (
-                  <Tabs.Panel value="fix" className="outline-none">
-                    <Markdown text={finding.fix_guidance} className="max-w-prose" />
-                  </Tabs.Panel>
-                ) : null}
-
-                {finding.ai_verdict ? (
-                  <Tabs.Panel value="review" className="flex flex-col gap-3 outline-none">
-                    <h4 className={cn(subheading, "flex items-center gap-2")}>
-                      {ReviewIcon ? (
-                        <ReviewIcon aria-hidden="true" className={cn("size-4", review?.tone)} />
-                      ) : null}
-                      Review: {AI_VERDICT_LABEL[finding.ai_verdict.verdict]}
-                    </h4>
-                    <p className="max-w-prose text-sm">{finding.ai_verdict.reason}</p>
-                    {finding.ai_verdict.quoted_code ? (
-                      <blockquote className="flex flex-col gap-1.5">
-                        <p className="text-xs text-muted-foreground">The reviewer quoted this code:</p>
-                        <CodeBlock code={finding.ai_verdict.quoted_code} startLine={null} />
-                      </blockquote>
-                    ) : null}
-                  </Tabs.Panel>
-                ) : null}
-              </div>
-            </Tabs.Root>
+            <ProofTabs tabs={tabs} renderPanel={renderPanel} />
           ) : (
             <p className="px-4 py-4 text-sm text-muted-foreground sm:px-5">
               No extra proof was recorded for this problem.

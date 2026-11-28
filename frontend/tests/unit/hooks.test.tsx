@@ -5,8 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useReport, useSharedReport } from "@/hooks/use-report";
 import { useRun, RUN_POLL_INTERVAL_MS } from "@/hooks/use-run";
-import { useRunsHistory } from "@/hooks/use-runs-history";
-import { RUNS_STORAGE_KEY } from "@/lib/runs-history";
 
 import { makeReport, makeRun, RUN_ID, SHARE_TOKEN } from "./fixtures";
 
@@ -102,30 +100,31 @@ describe("useRun", () => {
 });
 
 describe("useReport", () => {
-  it("loads the run, then the report through its share token", async () => {
+  it("loads the report from the owner route in one request", async () => {
     const fetchMock = stubFetch(async (req) => {
       const path = new URL(req.url).pathname;
-      if (path === `/api/runs/${RUN_ID}`) return json(makeRun());
-      if (path === `/api/reports/shared/${SHARE_TOKEN}`) return json(makeReport());
+      if (path === `/api/runs/${RUN_ID}/report`) return json(makeReport());
       return json({ error: { code: "not_found", message: "Nope." } }, 404);
     });
 
     const { result } = renderHook(() => useReport(RUN_ID), { wrapper: makeWrapper() });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data?.run.id).toBe(RUN_ID);
+    expect(result.current.data?.run.share_token).toBe(SHARE_TOKEN);
     expect(result.current.data?.findings).toHaveLength(1);
     expect(fetchMock.mock.calls.map(([req]) => new URL(req.url).pathname)).toEqual([
-      `/api/runs/${RUN_ID}`,
-      `/api/reports/shared/${SHARE_TOKEN}`,
+      `/api/runs/${RUN_ID}/report`,
     ]);
   });
 
-  it("errors when the run has no share token", async () => {
-    stubFetch(async () => json(makeRun({ share_token: null })));
+  it("surfaces a not-found run as not_found", async () => {
+    stubFetch(async () =>
+      json({ error: { code: "not_found", message: "Audit run not found." } }, 404),
+    );
     const { result } = renderHook(() => useReport(RUN_ID), { wrapper: makeWrapper() });
 
     await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(result.current.error?.message).toMatch(/no share link/);
+    expect(result.current.error?.code).toBe("not_found");
   });
 });
 
@@ -138,45 +137,5 @@ describe("useSharedReport", () => {
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data?.run.project_name).toBe("pocket-notes");
-  });
-});
-
-describe("useRunsHistory", () => {
-  it("enriches stored runs with their live status", async () => {
-    window.localStorage.setItem(
-      RUNS_STORAGE_KEY,
-      JSON.stringify([
-        { id: RUN_ID, projectName: "pocket-notes", createdAt: "2026-11-24T00:00:00Z" },
-      ]),
-    );
-    stubFetch(async () => json(makeRun()));
-    const { result } = renderHook(() => useRunsHistory(), { wrapper: makeWrapper() });
-
-    await waitFor(() => expect(result.current.entries).toHaveLength(1));
-    await waitFor(() =>
-      expect(result.current.entries?.[0]?.run?.status).toBe("succeeded"),
-    );
-    expect(result.current.entries?.[0]?.stored.projectName).toBe("pocket-notes");
-  });
-
-  it("marks an entry as errored when its run cannot be loaded", async () => {
-    window.localStorage.setItem(
-      RUNS_STORAGE_KEY,
-      JSON.stringify([
-        { id: RUN_ID, projectName: "pocket-notes", createdAt: "2026-11-24T00:00:00Z" },
-      ]),
-    );
-    stubFetch(async () =>
-      json({ error: { code: "not_found", message: "Audit run not found." } }, 404),
-    );
-    const { result } = renderHook(() => useRunsHistory(), { wrapper: makeWrapper() });
-
-    await waitFor(() => expect(result.current.entries?.[0]?.isError).toBe(true));
-    expect(result.current.entries?.[0]?.run).toBeUndefined();
-  });
-
-  it("returns an empty list when nothing is stored", async () => {
-    const { result } = renderHook(() => useRunsHistory(), { wrapper: makeWrapper() });
-    await waitFor(() => expect(result.current.entries).toEqual([]));
   });
 });

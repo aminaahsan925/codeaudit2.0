@@ -50,9 +50,9 @@ export type NodeEnv = "development" | "test" | "production";
 export interface Env {
   NODE_ENV: NodeEnv;
   /**
-   * @deprecated Always "" now that the API is same-origin. Kept only so
-   * callers that still prefix it (lib/api/reports.ts) build relative
-   * /api/... URLs. Not read from process.env. Use plain "/api/..." paths.
+   * @deprecated Always "" now that the API is same-origin (Next rewrites
+   * /api/* to BACKEND_URL). Not read from process.env and no longer used
+   * by the app. Use plain "/api/..." paths.
    */
   NEXT_PUBLIC_API_BASE_URL: "";
 }

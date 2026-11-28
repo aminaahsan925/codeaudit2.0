@@ -1,10 +1,10 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
 import { FindingCard, findingLocation } from "@/components/finding-card";
 
-import { makeFinding, RUN_ID } from "./fixtures";
+import { makeFinding, RUN_ID, SHARE_TOKEN } from "./fixtures";
 
 describe("findingLocation", () => {
   it("formats file and line", () => {
@@ -180,10 +180,129 @@ describe("FindingCard", () => {
     );
     await user.click(screen.getByRole("button", { name: "Show proof" }));
     const img = screen.getByAltText("Screenshot captured during the audit");
-    expect(img).toHaveAttribute(
-      "src",
-      `http://localhost:8000/api/runs/${RUN_ID}/artifacts/checkout.png`,
+    expect(img).toHaveAttribute("src", `/api/runs/${RUN_ID}/artifacts/checkout.png`);
+  });
+
+  it("adds the share token to the screenshot URL on the shared view", async () => {
+    const user = userEvent.setup();
+    render(
+      <FindingCard
+        finding={makeFinding({
+          evidence: { screenshot_url: `/api/runs/${RUN_ID}/artifacts/checkout.png` },
+        })}
+        index={1}
+        runId={RUN_ID}
+        artifactToken={SHARE_TOKEN}
+      />,
     );
+    await user.click(screen.getByRole("button", { name: "Show proof" }));
+    expect(screen.getByAltText("Screenshot captured during the audit")).toHaveAttribute(
+      "src",
+      `/api/runs/${RUN_ID}/artifacts/checkout.png?token=${SHARE_TOKEN}`,
+    );
+  });
+
+  it("shows a placeholder instead of a broken image when the screenshot is gone", async () => {
+    const user = userEvent.setup();
+    render(
+      <FindingCard
+        finding={makeFinding({
+          evidence: { screenshot_url: `/api/runs/${RUN_ID}/artifacts/checkout.png` },
+        })}
+        index={1}
+        runId={RUN_ID}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Show proof" }));
+    fireEvent.error(screen.getByAltText("Screenshot captured during the audit"));
+    expect(
+      screen.queryByAltText("Screenshot captured during the audit"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: "This screenshot is no longer available." }),
+    ).toBeVisible();
+  });
+
+  it("switches proof tabs on the first click and shows only the chosen panel", async () => {
+    const user = userEvent.setup();
+    render(
+      <FindingCard
+        finding={makeFinding({
+          trace: [
+            {
+              file: "src/routes/notes.ts",
+              line: 12,
+              snippet: "const id = req.params.id;",
+              label: "User input enters here",
+            },
+          ],
+          ai_verdict: {
+            verdict: "needs_review",
+            reason: "Check where the key is used.",
+            quoted_code: "",
+          },
+        })}
+        index={1}
+        runId={RUN_ID}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Show proof" }));
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "Evidence",
+      "Trace",
+      "How to fix",
+      "Review note",
+    ]);
+
+    const steps = [
+      ["Review note", "Check where the key is used."],
+      ["Trace", "User input enters here"],
+      ["How to fix", "Why it matters"],
+      ["Evidence", "const adminKey"],
+    ] as const;
+    for (const [name, text] of steps) {
+      await user.click(screen.getByRole("tab", { name }));
+      const selected = screen.getAllByRole("tab", { selected: true });
+      expect(selected.map((tab) => tab.textContent)).toEqual([name]);
+      // One panel at a time, labelled by the chosen tab, with its content.
+      const panels = screen.getAllByRole("tabpanel");
+      expect(panels).toHaveLength(1);
+      expect(panels[0]).toHaveAccessibleName(name);
+      expect(panels[0]).toHaveTextContent(text);
+    }
+  });
+
+  it("moves between proof tabs with the arrow keys", async () => {
+    const user = userEvent.setup();
+    render(
+      <FindingCard
+        finding={makeFinding({
+          ai_verdict: { verdict: "confirmed", reason: "Real key.", quoted_code: "" },
+        })}
+        index={1}
+        runId={RUN_ID}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Show proof" }));
+    const evidence = screen.getByRole("tab", { name: "Evidence" });
+    expect(evidence).toHaveAttribute("tabindex", "0");
+    expect(screen.getByRole("tab", { name: "How to fix" })).toHaveAttribute("tabindex", "-1");
+
+    evidence.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "How to fix" })).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "How to fix" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await user.keyboard("{End}");
+    expect(screen.getByRole("tab", { name: "Review note" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByText("Real key.")).toBeVisible();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Evidence" })).toHaveFocus();
   });
 
   it("hides the proof again on a second click", async () => {

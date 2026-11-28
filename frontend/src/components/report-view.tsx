@@ -1,6 +1,7 @@
 import { CircleCheck } from "lucide-react";
 
 import { JourneySteps } from "@/components/journey-steps";
+import { CoverageNotice } from "@/components/report/coverage-notice";
 import { problemCount } from "@/components/report/finding-copy";
 import { FindingsList } from "@/components/report/findings-list";
 import { FixedFindings } from "@/components/report/fixed-findings";
@@ -9,6 +10,7 @@ import { ReportActions } from "@/components/report/report-actions";
 import { ReportHeader } from "@/components/report/report-header";
 import { VerdictHero } from "@/components/report/verdict-hero";
 import { reportPdfUrl, sharedReportPath, type Report } from "@/lib/api";
+import { runCoverage } from "@/lib/report";
 
 /**
  * The full Launch Report, shared by /reports/[id] and /r/[token].
@@ -17,13 +19,22 @@ import { reportPdfUrl, sharedReportPath, type Report } from "@/lib/api";
  * fix-first list, what the rerun fixed, and the journey screenshots.
  * `readOnly` is the shared view: a read-only note, and "Run your own audit"
  * in place of Rerun.
+ *
+ * `shareToken` is the token from the shared link (/r/[token]). The shared
+ * API response leaves `run.share_token` empty, so the page passes its own
+ * token down for the PDF link, the share link and screenshot URLs. The
+ * owner view needs no token: the session cookie authorises the PDF and the
+ * screenshots. A guest run has no owner, so its PDF link uses the run's
+ * share token instead.
  */
 export function ReportView({
   report,
   readOnly = false,
+  shareToken = null,
 }: {
   report: Report;
   readOnly?: boolean;
+  shareToken?: string | null;
 }) {
   const {
     run,
@@ -33,14 +44,30 @@ export function ReportView({
     resolved_findings,
     score_change,
     previous_risk_score,
+    coverage_notes,
+    verdict_reason,
+    excluded_from_score,
   } = report;
-  const pdfUrl = reportPdfUrl(run.id, run.share_token);
-  const sharePath = run.share_token ? sharedReportPath(run.share_token) : null;
+  const token = shareToken ?? run.share_token;
+  const artifactToken = readOnly ? token : null;
+  // The shared view and a guest run authorise the PDF with the share token;
+  // without one there is no working link, so none is shown.
+  const pdfNeedsToken = readOnly || run.is_guest;
+  const pdfUrl =
+    pdfNeedsToken && !token ? null : reportPdfUrl(run.id, pdfNeedsToken ? token : null);
+  const sharePath = token ? sharedReportPath(token) : null;
   const isRerun = run.previous_run_id !== null;
+  const coverage = runCoverage(run);
 
   return (
     <div className={REPORT_PAGE}>
-      <ReportHeader run={run} readOnly={readOnly} />
+      <ReportHeader run={run} coverage={coverage} readOnly={readOnly} />
+
+      <CoverageNotice
+        liveSkippedReason={coverage.liveSkippedReason}
+        notes={coverage_notes}
+        readOnly={readOnly}
+      />
 
       <div className={REPORT_GRID}>
         <div className={REPORT_ASIDE}>
@@ -52,6 +79,9 @@ export function ReportView({
             previousRiskScore={previous_risk_score}
             scoreChange={score_change}
             fixedCount={resolved_findings.length}
+            liveChecked={coverage.liveChecked}
+            verdictReason={verdict_reason}
+            excludedFromScore={excluded_from_score}
           />
         </div>
 
@@ -89,13 +119,20 @@ export function ReportView({
                 </div>
               </div>
             ) : (
-              <FindingsList findings={findings} runId={run.id} />
+              <FindingsList findings={findings} runId={run.id} artifactToken={artifactToken} />
             )}
           </section>
 
           <FixedFindings findings={resolved_findings} />
 
-          <JourneySteps steps={journey_steps} runId={run.id} liveUrl={run.live_url} />
+          <JourneySteps
+            steps={journey_steps}
+            runId={run.id}
+            liveUrl={run.live_url}
+            liveChecked={coverage.liveChecked}
+            journeySkippedReason={coverage.journeySkippedReason}
+            artifactToken={artifactToken}
+          />
         </div>
       </div>
     </div>

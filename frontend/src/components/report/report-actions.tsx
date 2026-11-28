@@ -49,12 +49,8 @@ export function ReportActions({
   readOnly: boolean;
 }) {
   const pdf = pdfUrl ? (
-    <a
-      href={pdfUrl}
-      target="_blank"
-      rel="noreferrer"
-      className={cn(buttonVariants({ variant: "outline" }))}
-    >
+    // Same tab, as a download: the browser saves the file and the report stays open.
+    <a href={pdfUrl} download className={cn(buttonVariants({ variant: "outline" }))}>
       <Download aria-hidden="true" />
       <span className="max-sm:sr-only">Download PDF</span>
     </a>

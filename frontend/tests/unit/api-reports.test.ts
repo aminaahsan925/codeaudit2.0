@@ -84,13 +84,24 @@ describe("sharedReportPath", () => {
 });
 
 describe("reportPdfUrl", () => {
-  it("builds the PDF link with the share token as the query", () => {
+  it("builds a relative PDF link with the share token as the query", () => {
     expect(reportPdfUrl(RUN_ID, SHARE_TOKEN)).toBe(
-      `http://localhost:8000/api/runs/${RUN_ID}/report.pdf?token=${SHARE_TOKEN}`,
+      `/api/runs/${RUN_ID}/report.pdf?token=${SHARE_TOKEN}`,
     );
   });
 
-  it("returns null without a share token", () => {
-    expect(reportPdfUrl(RUN_ID, null)).toBeNull();
+  it("builds the owner's link without a token", () => {
+    expect(reportPdfUrl(RUN_ID)).toBe(`/api/runs/${RUN_ID}/report.pdf`);
+    expect(reportPdfUrl(RUN_ID, null)).toBe(`/api/runs/${RUN_ID}/report.pdf`);
+  });
+
+  it("encodes the token", () => {
+    expect(reportPdfUrl(RUN_ID, "a b&c")).toBe(
+      `/api/runs/${RUN_ID}/report.pdf?token=a%20b%26c`,
+    );
+  });
+
+  it("never builds an absolute URL", () => {
+    expect(reportPdfUrl(RUN_ID, SHARE_TOKEN)).toMatch(/^\/api\//);
   });
 });

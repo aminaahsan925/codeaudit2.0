@@ -55,13 +55,17 @@ function NotFound({ readOnly }: { readOnly: boolean }) {
  * Loading, error, not-finished and report states for a Launch Report page.
  * Shared by /reports/[id] and /r/[token]; only the query differs.
  * `readOnly` is the shared view: no Rerun and no links to the owner's reports.
+ * `shareToken` is the shared link's token, passed on to the report's PDF
+ * and screenshot URLs.
  */
 export function ReportPageContent({
   query,
   readOnly = false,
+  shareToken = null,
 }: {
   query: UseQueryResult<Report, ApiError>;
   readOnly?: boolean;
+  shareToken?: string | null;
 }) {
   if (query.isPending) {
     return <ReportSkeleton />;
@@ -148,5 +152,5 @@ export function ReportPageContent({
     );
   }
 
-  return <ReportView report={report} readOnly={readOnly} />;
+  return <ReportView report={report} readOnly={readOnly} shareToken={shareToken} />;
 }

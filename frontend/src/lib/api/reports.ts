@@ -1,7 +1,5 @@
 import type { components } from "@/types/api";
 
-import { env } from "@/lib/env";
-
 import { apiClient, apiRequest, type RequestOptions } from "./client";
 
 export type Report = components["schemas"]["ReportResponse"];
@@ -18,11 +16,9 @@ export type Evidence = components["schemas"]["Evidence"];
 export type HttpEvidence = components["schemas"]["HttpEvidence"];
 
 /**
- * GET /api/runs/{run_id}/report: the full report for a run.
- *
- * This endpoint requires a bearer token. This build has no login UI, so
- * guest report pages resolve the report through the run's public share
- * token instead (see `useReport`); this helper stays for authenticated use.
+ * GET /api/runs/{run_id}/report: the full report for a run. Readable by the
+ * run's owner (session cookie) and, for a guest run, by anyone with its id.
+ * The run in the response keeps its share token.
  */
 export async function getReport(
   runId: string,
@@ -38,7 +34,11 @@ export async function getReport(
   );
 }
 
-/** GET /api/reports/shared/{token}: the full report by share token (public). */
+/**
+ * GET /api/reports/shared/{token}: the full report by share token (public).
+ * The run in the response has `share_token: null`; the caller already holds
+ * the token and passes it on to the PDF and screenshot URLs.
+ */
 export async function getSharedReport(
   token: string,
   options?: RequestOptions,
@@ -59,14 +59,12 @@ export function sharedReportPath(token: string): string {
 }
 
 /**
- * Direct link to the report PDF. The share token authorises the download,
- * so no bearer token is needed. Returns null without a token: the PDF
- * endpoint rejects anonymous requests.
+ * Relative link to the report PDF (`/api/runs/{id}/report.pdf`). Without a
+ * token the owner's session cookie authorises the download; the shared view
+ * (and a guest run, which has no owner) passes the share token, sent as
+ * `?token=<share token>`.
  */
-export function reportPdfUrl(runId: string, shareToken: string | null): string | null {
-  if (!shareToken) return null;
-  return (
-    `${env.NEXT_PUBLIC_API_BASE_URL}/api/runs/${encodeURIComponent(runId)}/report.pdf` +
-    `?token=${encodeURIComponent(shareToken)}`
-  );
+export function reportPdfUrl(runId: string, shareToken?: string | null): string {
+  const path = `/api/runs/${encodeURIComponent(runId)}/report.pdf`;
+  return shareToken ? `${path}?token=${encodeURIComponent(shareToken)}` : path;
 }
