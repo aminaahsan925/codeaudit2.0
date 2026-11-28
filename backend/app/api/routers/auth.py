@@ -5,7 +5,8 @@ sets a short-lived signed HttpOnly cookie holding state, code verifier and
 nonce, then redirects to Google; the callback checks that cookie (single
 use), swaps the code, verifies the ID token locally and signs the user in.
 Demo sign-in creates a fresh, clearly-labelled demo user each time; it is
-available outside production, or in production when DEMO_LOGIN_ENABLED.
+available outside production, or in production when DEMO_LOGIN_ENABLED,
+and limited per client IP (DEMO_LOGIN_RATE_LIMIT_PER_HOUR).
 
 Sessions travel as an HttpOnly, host-only, SameSite=Lax cookie (Secure in
 production), never in a URL, a response body or JavaScript storage. Every
@@ -26,6 +27,7 @@ from fastapi.responses import RedirectResponse, Response
 from app.api.deps import CurrentPrincipal, DbSession, HttpClient, JwksClient, SettingsDep
 from app.core.config import Settings
 from app.core.errors import NotFoundError
+from app.core.ratelimit import client_ip
 from app.core.security import (
     CSRF_COOKIE_NAME,
     OAUTH_COOKIE_NAME,
@@ -170,13 +172,18 @@ def google_callback(
 @router.post(
     "/demo-login",
     summary="Demo sign-in (no Google account)",
-    responses=error_responses(403, 404),
+    responses=error_responses(403, 404, 429),
 )
-def demo_login(response: Response, settings: SettingsDep, session: DbSession) -> SessionResponse:
+def demo_login(
+    request: Request, response: Response, settings: SettingsDep, session: DbSession
+) -> SessionResponse:
     """Sign in as a brand-new, clearly-labelled demo user. Sets the session
-    and CSRF cookies; the session token is never in the body."""
+    and CSRF cookies; the session token is never in the body. Limited per
+    client IP (429 rate_limited when over)."""
     try:
-        signed_in = sign_in_demo(session, settings)
+        signed_in = sign_in_demo(
+            session, settings, client_ip=client_ip(request, settings.trusted_proxy_hops)
+        )
     except SignInUnavailableError:
         raise NotFoundError("Demo sign-in is not available.") from None
     _set_sign_in_cookies(response, signed_in, settings)

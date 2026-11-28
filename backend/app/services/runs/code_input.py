@@ -26,7 +26,6 @@ show the user: no stack traces, no git stderr, no internals.
 from __future__ import annotations
 
 import contextlib
-import os
 import re
 import shutil
 import stat
@@ -35,7 +34,7 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 
-from app.services.scan.external import _scanner_env
+from app.services.scan.external import GIT_ISOLATION_CONFIG, git_isolated_env
 from app.services.storage import remove_tree, temp_workdir
 
 CLONE_TIMEOUT_SECONDS = 120
@@ -44,16 +43,6 @@ MAX_ZIP_FILES = 2000
 _CHUNK_BYTES = 64 * 1024
 
 _GITHUB_URL_RE = re.compile(r"^https://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$")
-
-
-# git -c options for every clone: no hooks from anywhere, symlinks become
-# plain files, no credential helper, no fsmonitor command.
-_GIT_ISOLATION_CONFIG = (
-    "core.hooksPath=" + os.devnull,
-    "core.symlinks=false",
-    "core.fsmonitor=false",
-    "credential.helper=",
-)
 
 
 class CodeInputError(ValueError):
@@ -67,35 +56,10 @@ def code_workspace() -> Iterator[Path]:
         yield path
 
 
-def _git_env() -> dict[str, str]:
-    """The env git clone runs with: the scanners' minimal env plus isolation.
-
-    GIT_CONFIG_NOSYSTEM and GIT_CONFIG_GLOBAL keep the server's git config
-    (credential helpers, URL rewrites, hooks paths) out; GIT_TERMINAL_PROMPT
-    makes a private repo fail fast instead of waiting for a password.
-    Windows also needs SYSTEMROOT, or git cannot open a network socket.
-    """
-    env = _scanner_env()
-    env.update(
-        {
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_ASKPASS": "",
-            "GIT_LFS_SKIP_SMUDGE": "1",
-        }
-    )
-    if os.name == "nt":
-        system_root = os.environ.get("SYSTEMROOT")
-        if system_root:
-            env["SYSTEMROOT"] = system_root
-    return env
-
-
 def _git_clone_command(git: str, repo_url: str, target: Path) -> list[str]:
     command = [git]
-    for option in _GIT_ISOLATION_CONFIG:
-        command += ["-c", option]
+    for key, value in GIT_ISOLATION_CONFIG:
+        command += ["-c", f"{key}={value}"]
     return [*command, "clone", "--single-branch", "--template=", repo_url, str(target)]
 
 
@@ -131,7 +95,7 @@ def clone_repo(repo_url: str, target: Path, *, timeout: int = CLONE_TIMEOUT_SECO
                 text=True,
                 check=False,
                 shell=False,
-                env=_git_env(),
+                env=git_isolated_env(),
             )
         except subprocess.TimeoutExpired as exc:
             raise CodeInputError(

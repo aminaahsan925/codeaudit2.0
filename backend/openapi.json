@@ -1347,7 +1347,7 @@
     },
     "/api/auth/demo-login": {
       "post": {
-        "description": "Sign in as a brand-new, clearly-labelled demo user. Sets the session\nand CSRF cookies; the session token is never in the body.",
+        "description": "Sign in as a brand-new, clearly-labelled demo user. Sets the session\nand CSRF cookies; the session token is never in the body. Limited per\nclient IP (429 rate_limited when over).",
         "operationId": "demo_login_api_auth_demo_login_post",
         "responses": {
           "200": {
@@ -1379,6 +1379,16 @@
               }
             },
             "description": "Not Found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
           }
         },
         "summary": "Demo sign-in (no Google account)",
@@ -1630,6 +1640,16 @@
               }
             },
             "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
           }
         },
         "security": [
@@ -1696,6 +1716,16 @@
               }
             },
             "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
           }
         },
         "security": [

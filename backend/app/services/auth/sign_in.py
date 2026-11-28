@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.core.ratelimit import enforce_demo_login_rate_limit
 from app.core.security import (
     OAuthFlow,
     constant_time_equals,
@@ -91,10 +92,15 @@ def _issue_session(settings: Settings, user: User) -> SignedIn:
     return SignedIn(user=user, session_token=token)
 
 
-def sign_in_demo(session: Session, settings: Settings) -> SignedIn:
-    """Create a fresh demo user and sign them in."""
+def sign_in_demo(session: Session, settings: Settings, *, client_ip: str) -> SignedIn:
+    """Create a fresh demo user and sign them in.
+
+    Each call mints a new user, so sign-ins are limited per client IP
+    (RateLimitedError when over); otherwise a script could create users
+    without end and reset the per-user audit limit every time."""
     if not demo_login_enabled(settings):
         raise SignInUnavailableError
+    enforce_demo_login_rate_limit(session, settings, client_ip)
     user = create_demo_user(session)
     session.commit()
     return _issue_session(settings, user)

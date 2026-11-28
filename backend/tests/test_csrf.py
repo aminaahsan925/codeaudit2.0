@@ -93,20 +93,54 @@ def test_safe_methods_are_not_checked(client: TestClient) -> None:
     assert _signed_in(client).get("/api/test/write").status_code == 200
 
 
-def test_guest_write_without_session_cookie_is_not_blocked(client: TestClient) -> None:
+def test_guest_write_without_session_cookie_needs_no_token(client: TestClient) -> None:
     client.cookies.set(CSRF_COOKIE_NAME, TOKEN)
 
     assert client.post("/api/test/write").status_code == 200
-    assert (
-        client.post("/api/test/write", headers={"Origin": "https://evil.example"}).status_code
-        == 200
-    )
+    assert client.post("/api/test/write", headers={"Origin": FRONTEND}).status_code == 200
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+@pytest.mark.parametrize("origin", ["https://evil.example", "null", "http://app.example.com"])
+def test_cross_site_origin_is_rejected_without_a_session_cookie(
+    client: TestClient, method: str, origin: str
+) -> None:
+    """Login CSRF: a cross-site form POST has no session cookie yet, but the
+    Origin allow-list still applies."""
+    _assert_csrf_failed(client.request(method, "/api/test/write", headers={"Origin": origin}))
+
+
+@pytest.mark.parametrize(
+    "origin", [ALLOWED_ORIGIN, FRONTEND, "HTTPS://APP.EXAMPLE.COM", "http://testserver"]
+)
+def test_trusted_origin_without_a_session_cookie_is_allowed(
+    client: TestClient, origin: str
+) -> None:
+    assert client.post("/api/test/write", headers={"Origin": origin}).status_code == 200
+
+
+def test_cross_site_safe_method_is_not_checked(client: TestClient) -> None:
+    response = client.get("/api/test/write", headers={"Origin": "https://evil.example"})
+
+    assert response.status_code == 200
 
 
 def test_bearer_only_request_is_not_blocked(client: TestClient, api_token: str) -> None:
     response = client.post("/api/test/write", headers={"Authorization": f"Bearer {api_token}"})
 
     assert response.status_code == 200
+
+
+def test_bearer_request_from_a_cross_site_origin_is_rejected(
+    client: TestClient, api_token: str
+) -> None:
+    """API clients send no Origin; a browser page on another site does."""
+    response = client.post(
+        "/api/test/write",
+        headers={"Authorization": f"Bearer {api_token}", "Origin": "https://evil.example"},
+    )
+
+    _assert_csrf_failed(response)
 
 
 # ------------------------------------------------------------------ Origin

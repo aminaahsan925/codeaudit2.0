@@ -32,13 +32,14 @@ verify is `401`, never silently treated as a guest.
 
 ### CSRF
 
-Applies to `POST`, `PUT`, `PATCH` and `DELETE` requests that carry the
-`launchaudit_session` cookie. Requests without it (guests, Bearer clients)
-pass through.
+Applies to `POST`, `PUT`, `PATCH` and `DELETE` requests.
 
-1. If an `Origin` header is sent, it must be a `CORS_ORIGINS` entry,
-   `FRONTEND_URL`, or the API's own origin.
-2. The `X-CSRF-Token` header must equal the `launchaudit_csrf` cookie.
+1. Every such request: if an `Origin` header is sent, it must be a
+   `CORS_ORIGINS` entry, `FRONTEND_URL`, or the API's own origin. This
+   also blocks cross-site sign-in (login CSRF) for guests.
+2. Requests that carry the `launchaudit_session` cookie must also send an
+   `X-CSRF-Token` header equal to the `launchaudit_csrf` cookie. Requests
+   without the cookie (guests, Bearer clients) skip this check.
 
 Otherwise: `403` with code `csrf_failed`. Get the token from the cookie,
 or from `GET /api/auth/csrf`.
@@ -72,7 +73,7 @@ Every non-2xx response has this shape. No stack traces or internal details are e
 | 405 | `method_not_allowed` | Wrong HTTP method |
 | 413 | `payload_too_large` | Body over the size limit |
 | 422 | `validation_error` | Body/query failed validation |
-| 429 | `rate_limited` | Too many audit runs in the last hour |
+| 429 | `rate_limited` | Hourly limit reached: audit runs (per user, or per client IP for guests; demo users count against both), demo sign-ins per client IP (`DEMO_LOGIN_RATE_LIMIT_PER_HOUR`, default 5), domain token requests and checks per caller (`DOMAIN_TOKEN_RATE_LIMIT_PER_HOUR`, `DOMAIN_CHECK_RATE_LIMIT_PER_HOUR`, default 30 each) |
 | 500 | `internal_error` | Unexpected server error (logged server-side) |
 
 ## Health

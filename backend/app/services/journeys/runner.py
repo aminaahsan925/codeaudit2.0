@@ -21,17 +21,34 @@ artifact dir (created on demand), under fixed step-NN-*.png names only.
 The browser is launched with the proxy disabled so localhost targets work
 on machines with a proxy configured. Credentials are never logged.
 
-The target gets the same SSRF protection as the live checks: the base URL
-is validated with the live client's DNS-resolving check before the browser
-launches, and every request the browser makes (including redirects) is
-checked again through request routing, so a page can never steer the
-browser at a private or metadata address.
+The target gets the same SSRF protection as the live checks:
+
+- The base URL is validated with the live client's DNS-resolving check
+  before the browser launches.
+- Chromium resolves DNS itself, so a validated host could rebind to a
+  private address between our check and the browser's lookup. The target
+  host is therefore pinned to the validated address with the launch flag
+  `--host-resolver-rules=MAP <host> <ip>`: the browser never looks it up.
+- Every request the browser makes (including redirects and popups) is
+  checked again through context-level request routing; any other host must
+  resolve to a public address (checked once per host), so a page can never
+  steer the browser at a private or metadata address by name or literal.
+- Service workers are blocked (their fetches would bypass routing) and
+  every WebSocket is closed before it connects (routing does not see them).
+  WebRTC is limited to proxied UDP, so it cannot probe internal addresses.
+
+Residual risk: hosts other than the target are still resolved by Chromium,
+so a third-party host that rebinds between our check and Chromium's lookup
+is not pinned. Only subresources and navigations to such hosts are affected.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -42,6 +59,7 @@ from playwright.sync_api import (
     Playwright,
     Request,
     Route,
+    WebSocketRoute,
     sync_playwright,
 )
 from playwright.sync_api import (
@@ -118,29 +136,105 @@ class JourneyNotApplicableError(Exception):
     """Raised when the app is not a shop the journey can drive (no /signup)."""
 
 
-def _check_target_allowed(base_url: str, settings: Settings) -> None:
+# A DNS name Chromium can be given in a host resolver rule: lower-case
+# ASCII labels only, so no rule syntax (",", " ", "*", "?") can sneak in.
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_RESOLVER_HOST_RE = re.compile(rf"^(?=.{{1,253}}$){_LABEL}(?:\.{_LABEL})*$")
+
+# Browser context options for every journey: no service workers (their
+# requests bypass routing), no downloads.
+CONTEXT_OPTIONS: dict[str, object] = {"service_workers": "block", "accept_downloads": False}
+
+_BASE_LAUNCH_ARGS = (
+    "--no-proxy-server",
+    "--disable-dev-shm-usage",
+    # WebRTC may only use proxied UDP, and there is no proxy: no UDP probing
+    # of internal addresses from page scripts.
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class JourneyTarget:
+    """The validated journey host and the address the browser must use.
+
+    `pinned_ip` is None when the host is an IP literal (nothing to resolve).
+    """
+
+    host: str
+    pinned_ip: str | None
+
+
+def _pick_address(addresses: list[str]) -> str:
+    """The validated address to pin: IPv4 first (most reachable), else the first."""
+    for address in addresses:
+        if isinstance(ipaddress.ip_address(address), ipaddress.IPv4Address):
+            return address
+    return addresses[0]
+
+
+def _check_target_allowed(base_url: str, settings: Settings) -> JourneyTarget:
     """The journey target must pass the same SSRF check as live checks.
 
     The hostname is resolved and every address must be public, unless
     loopback targets are explicitly allowed outside production. Cloud
-    metadata addresses are always blocked, even in loopback mode.
+    metadata addresses are always blocked, even in loopback mode. Returns
+    the host and the validated address to pin it to in the browser.
     """
     try:
-        assert_url_allowed(base_url, allow_loopback=loopback_allowed(settings))
+        addresses = assert_url_allowed(base_url, allow_loopback=loopback_allowed(settings))
     except SsrfBlockedError as exc:
         raise JourneyTargetBlockedError(f"Journey target {base_url} is not allowed: {exc}") from exc
+    host = (urlparse(base_url).hostname or "").rstrip(".").lower()
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return JourneyTarget(host=host, pinned_ip=None)
+    if not _RESOLVER_HOST_RE.fullmatch(host):
+        # A name the browser would spell differently (IDN, odd characters)
+        # could not be pinned, and an unpinned host could be rebound.
+        raise JourneyTargetBlockedError(
+            f"Journey target {base_url} is not allowed: use a plain ASCII (punycode) host name"
+        )
+    return JourneyTarget(host=host, pinned_ip=_pick_address(addresses))
+
+
+def host_resolver_rules(target: JourneyTarget) -> str | None:
+    """Chromium `--host-resolver-rules` value pinning the target host, or None.
+
+    The rule maps the host (and its trailing-dot form) to the validated
+    address on every port, so Chromium never resolves it itself.
+    """
+    if target.pinned_ip is None:
+        return None
+    ip = ipaddress.ip_address(target.pinned_ip)
+    mapped = f"[{ip}]" if isinstance(ip, ipaddress.IPv6Address) else str(ip)
+    return f"MAP {target.host} {mapped}, MAP {target.host}. {mapped}"
+
+
+def launch_args(target: JourneyTarget) -> list[str]:
+    """Chromium launch arguments: proxy off, WebRTC limited, target host pinned."""
+    args = list(_BASE_LAUNCH_ARGS)
+    rules = host_resolver_rules(target)
+    if rules is not None:
+        args.append(f"--host-resolver-rules={rules}")
+    return args
 
 
 def _is_request_allowed(url: str, *, allow_loopback: bool, cache: dict[str, bool]) -> bool:
     """Whether the browser may fetch this URL (checked per host, cached).
 
-    Only http(s) URLs whose host passes the SSRF check are allowed. The
-    cache keeps one DNS lookup per host for the whole journey.
+    Only http(s) URLs whose host passes the SSRF check are allowed: every
+    address the host resolves to must be public (or loopback/private when
+    explicitly allowed outside production). The cache keeps one DNS lookup
+    per host for the whole journey.
     """
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         return False
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").rstrip(".").lower()
     if not host:
         return False
     if host not in cache:
@@ -152,17 +246,31 @@ def _is_request_allowed(url: str, *, allow_loopback: bool, cache: dict[str, bool
     return cache[host]
 
 
-def _guarded_page(browser: Browser, settings: Settings) -> Page:
+def _any_url(_url: str) -> bool:
+    return True
+
+
+def _block_websocket(ws: WebSocketRoute) -> None:
+    """Close a page's WebSocket without ever connecting it to a server."""
+    with suppress(Exception):
+        ws.close()
+
+
+def _guarded_page(browser: Browser, settings: Settings, target: JourneyTarget) -> Page:
     """A page whose every request is SSRF-checked before it is sent.
 
     Without this, a redirect or a form action on the target could steer
     the browser at a private or metadata address after the base URL
     itself passed validation. Blocked requests are aborted, which fails
-    the current step (a finding) instead of fetching the address.
+    the current step (a finding) instead of fetching the address. Routing
+    is set on the context, so popups are covered too; service workers are
+    blocked and WebSockets are closed before they connect, since neither is
+    seen by request routing. The target host is already validated and
+    pinned (see launch_args), so it is not looked up again.
     """
-    page = browser.new_page()
+    context = browser.new_context(**CONTEXT_OPTIONS)  # type: ignore[arg-type]
     allow_loopback = loopback_allowed(settings)
-    cache: dict[str, bool] = {}
+    cache: dict[str, bool] = {target.host: True}
 
     def _on_route(route: Route, request: Request) -> None:
         if _is_request_allowed(request.url, allow_loopback=allow_loopback, cache=cache):
@@ -170,16 +278,14 @@ def _guarded_page(browser: Browser, settings: Settings) -> Page:
         else:
             route.abort()
 
-    page.route("**/*", _on_route)
-    return page
+    context.route_web_socket(_any_url, _block_websocket)
+    context.route("**/*", _on_route)
+    return context.new_page()
 
 
-def _launch(p: Playwright):
-    """Launch headless Chromium with the proxy disabled (localhost safe)."""
-    return p.chromium.launch(
-        headless=True,
-        args=["--no-proxy-server", "--disable-dev-shm-usage"],
-    )
+def _launch(p: Playwright, target: JourneyTarget):
+    """Launch headless Chromium (see launch_args) with the target host pinned."""
+    return p.chromium.launch(headless=True, args=launch_args(target))
 
 
 def _wait_loaded(page: Page, timeout_ms: int) -> None:
@@ -534,7 +640,7 @@ def run_journey(
     produced for the failed step. An app with no /signup page skips every
     step with NO_SIGNUP_NOTE and produces no finding.
     """
-    _check_target_allowed(base_url, settings)
+    target = _check_target_allowed(base_url, settings)
     out_path = Path(artifact_dir)
     base_url = base_url.rstrip("/")
     email = credentials.email
@@ -553,9 +659,9 @@ def run_journey(
     ]
 
     with sync_playwright() as p:
-        browser = _launch(p)
+        browser = _launch(p, target)
         try:
-            page = _guarded_page(browser, settings)
+            page = _guarded_page(browser, settings, target)
             for index, (name, filename, fn) in enumerate(
                 zip(STEP_NAMES, STEP_SCREENSHOTS, step_fns, strict=True)
             ):

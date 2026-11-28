@@ -817,7 +817,7 @@ def test_startup_validation_of_injected_settings_lists_everything(
             {
                 "google_client_id": "id",
                 "google_client_secret": GOOGLE_SECRET,
-                "google_redirect_uri": "https://api.example.com/api/auth/google/callback",
+                "google_redirect_uri": "https://app.example.com/api/auth/google/callback",
             },
             True,
         ),
@@ -837,6 +837,89 @@ def test_google_settings_are_all_or_nothing_in_production(
         with pytest.raises(SettingsError) as excinfo:
             validate_startup_config(settings)
         assert GOOGLE_SECRET not in str(excinfo.value)
+
+
+GOOGLE_PAIR = {"google_client_id": "id", "google_client_secret": GOOGLE_SECRET}
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "https://app.example.com/api/auth/google/callback",
+        "https://APP.example.com/api/auth/google/callback",
+        "https://app.example.com:443/api/auth/google/callback",
+    ],
+)
+def test_production_redirect_uri_on_the_frontend_callback_is_accepted(
+    settings_factory: SettingsFactory, redirect_uri: str
+) -> None:
+    settings = settings_factory(
+        **PRODUCTION_VALUES, **GOOGLE_PAIR, google_redirect_uri=redirect_uri
+    )
+
+    validate_startup_config(settings)
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "https://evil.example.net/api/auth/google/callback",  # another site
+        "https://api.example.com/api/auth/google/callback",  # another host
+        "https://sub.app.example.com/api/auth/google/callback",  # a subdomain
+        "https://app.example.com:8443/api/auth/google/callback",  # another port
+        "https://app.example.com/auth/google/callback",  # wrong path
+        "https://app.example.com/api/auth/google/callback/",  # trailing slash
+        "https://app.example.com/api/auth/google/callback?next=/x",  # query
+        "https://user@app.example.com/api/auth/google/callback",  # userinfo
+    ],
+)
+def test_production_redirect_uri_off_the_frontend_callback_is_rejected(
+    settings_factory: SettingsFactory, redirect_uri: str
+) -> None:
+    settings = settings_factory(
+        **PRODUCTION_VALUES, **GOOGLE_PAIR, google_redirect_uri=redirect_uri
+    )
+
+    with pytest.raises(SettingsError) as excinfo:
+        validate_startup_config(settings)
+
+    message = str(excinfo.value)
+    assert list(excinfo.value.problems) == ["GOOGLE_REDIRECT_URI"]
+    assert "must be FRONTEND_URL + /api/auth/google/callback" in message
+    # Named by variable only: neither the URI nor any of its parts leak.
+    assert redirect_uri not in message
+    for part in ("evil.example.net", "api.example.com", "sub.app", "8443", "next=", "user@"):
+        assert part not in message
+    assert GOOGLE_SECRET not in message
+
+
+def test_production_env_redirect_uri_on_another_origin_is_named(
+    production_env: pytest.MonkeyPatch,
+) -> None:
+    error = _startup_error(
+        production_env,
+        {
+            "GOOGLE_CLIENT_ID": "id.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": GOOGLE_SECRET,
+            "GOOGLE_REDIRECT_URI": "https://evil.example.net/api/auth/google/callback",
+        },
+    )
+
+    message = str(error)
+    assert list(error.problems) == ["GOOGLE_REDIRECT_URI"]
+    assert "  - GOOGLE_REDIRECT_URI (must be FRONTEND_URL + /api/auth/google/callback" in message
+    assert "evil.example.net" not in message
+    _assert_no_secret_values(message)
+
+
+def test_redirect_uri_origin_rule_is_production_only(settings_factory: SettingsFactory) -> None:
+    settings = settings_factory(
+        **GOOGLE_PAIR,
+        google_redirect_uri="http://localhost:8000/api/auth/google/callback",
+        session_secret=SESSION_SECRET,
+    )
+
+    validate_startup_config(settings)
 
 
 def test_config_check_cli_prints_the_block_and_exits_non_zero(

@@ -5,6 +5,7 @@ values carry an inline `gitleaks:allow` comment.
 """
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -305,7 +306,12 @@ def test_scanners_run_with_minimal_env(tmp_path, monkeypatch) -> None:
     home = Path(seen_envs[0]["HOME"])
     assert home.is_dir(), "the scanner HOME persists after the scan"
     assert home != Path.home(), "the scanner HOME is not the server home"
-    allowed = {"PATH", "HOME"} | set(external._PROXY_VARS) | set(external._NO_PROXY_VARS)
+    allowed = (
+        {"PATH", "HOME"}
+        | set(external._PROXY_VARS)
+        | set(external._NO_PROXY_VARS)
+        | external.git_isolated_env_names()
+    )
     for env in seen_envs:
         assert set(env) <= allowed
         assert "PATH" in env and "HOME" in env
@@ -314,6 +320,83 @@ def test_scanners_run_with_minimal_env(tmp_path, monkeypatch) -> None:
             if name in env:
                 assert "@" not in env[name], "proxy credentials must be stripped"
     assert all(homes_existed)
+
+
+def _assert_git_isolated(env: dict[str, str]) -> None:
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_ASKPASS"] == ""
+    assert env["GIT_LFS_SKIP_SMUDGE"] == "1"
+    count = int(env["GIT_CONFIG_COUNT"])
+    config = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)}
+    assert config == {
+        "core.hooksPath": os.devnull,
+        "core.symlinks": "false",
+        "core.fsmonitor": "false",
+        "credential.helper": "",
+    }
+
+
+def test_gitleaks_runs_with_git_isolation_env(tmp_path, monkeypatch) -> None:
+    """gitleaks runs `git log` in the clone: it gets the same git isolation
+    as git clone (no system/global config, no prompts, no hooks)."""
+    (tmp_path / ".git").mkdir()
+    seen: dict[str, dict[str, str]] = {}
+
+    def _capture(command: list[str], **kwargs):
+        seen[Path(command[0]).name] = kwargs["env"]
+        return _completed("[]" if Path(command[0]).name == "gitleaks" else '{"results": []}')
+
+    monkeypatch.setattr(external.subprocess, "run", _capture)
+    monkeypatch.setattr(external, "find_tool", lambda name, tools_dir=None: f"/fake/{name}")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/home/server/.gitconfig")
+    monkeypatch.setenv("GIT_DIR", "/srv/other-repo/.git")
+    run_external_tools(tmp_path, [])
+
+    assert "gitleaks" in seen and "semgrep" in seen
+    for env in seen.values():
+        _assert_git_isolated(env)
+        assert "GIT_DIR" not in env, "server git vars never reach a scanner"
+
+
+def test_git_isolated_env_is_shared_with_git_clone() -> None:
+    """One helper builds the env for git clone and for scanners."""
+    from app.services.runs import code_input
+
+    assert code_input.git_isolated_env is external.git_isolated_env
+    env = external.git_isolated_env()
+    _assert_git_isolated(env)
+    assert set(env) <= (
+        {"PATH", "HOME"}
+        | set(external._PROXY_VARS)
+        | set(external._NO_PROXY_VARS)
+        | external.git_isolated_env_names()
+    )
+
+
+def test_git_isolated_env_overrides_repo_config_for_real_git(tmp_path) -> None:
+    """Real git reads the GIT_CONFIG_COUNT entries above repo-local config."""
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git is not installed")
+    env = external.git_isolated_env()
+    subprocess.run([git, "init", "-q", str(tmp_path)], env=env, check=True, timeout=30)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git, "-C", str(tmp_path), "config", "core.hooksPath", str(tmp_path / "evil-hooks")],
+        env=env,
+        check=True,
+        timeout=30,
+    )
+    shown = subprocess.run(  # noqa: S603
+        [git, "-C", str(tmp_path), "config", "--show-origin", "core.hooksPath"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert shown.stdout.split() == ["command", "line:", os.devnull]
 
 
 def test_strip_proxy_auth() -> None:
@@ -358,7 +441,12 @@ def test_run_passes_minimal_env_to_real_subprocess(monkeypatch) -> None:
     code, out, _err, timed_out = external._run([env_bin], timeout=30)
     assert not timed_out
     assert code == 0
-    allowed = {"PATH", "HOME"} | set(external._PROXY_VARS) | set(external._NO_PROXY_VARS)
+    allowed = (
+        {"PATH", "HOME"}
+        | set(external._PROXY_VARS)
+        | set(external._NO_PROXY_VARS)
+        | external.git_isolated_env_names()
+    )
     assert len(passed_envs) == 1
     assert set(passed_envs[0]) <= allowed, "our env builder passes only allowlisted vars"
     child_env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)

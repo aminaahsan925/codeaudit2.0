@@ -729,6 +729,129 @@ def test_demo_login_while_signed_in_needs_csrf_token(make_auth_client: MakeClien
     assert allowed.status_code == 200
 
 
+# ------------------------------------------------- demo login: CSRF and limits
+
+
+def test_demo_login_from_a_cross_site_origin_is_rejected(
+    make_auth_client: MakeClient, db_session: Session
+) -> None:
+    """Login CSRF: a cross-site form POST has no session cookie, but must
+    not sign the victim's browser in to an attacker-made account."""
+    client = make_auth_client()
+
+    response = client.post("/api/auth/demo-login", headers={"Origin": "https://evil.example"})
+
+    assert response.status_code == 403
+    assert response.json() == {
+        "error": {"code": "csrf_failed", "message": "Cross-site request blocked."}
+    }
+    assert SESSION_COOKIE_NAME not in _set_cookies(response)
+    assert db_session.scalars(select(UserModel)).all() == []
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://localhost:3000",  # FRONTEND_URL: browser requests via the Next proxy
+        "https://testserver",  # the API's own origin
+        None,  # API clients and server-side callers send no Origin
+    ],
+)
+def test_demo_login_from_a_trusted_or_absent_origin_is_allowed(
+    make_auth_client: MakeClient, origin: str | None
+) -> None:
+    client = make_auth_client()
+    headers = {"Origin": origin} if origin is not None else {}
+
+    response = client.post("/api/auth/demo-login", headers=headers)
+
+    assert response.status_code == 200
+    assert SESSION_COOKIE_NAME in _set_cookies(response)
+
+
+def test_demo_login_rate_limit_defaults_to_five_per_hour(settings_factory: SettingsFactory) -> None:
+    assert settings_factory().demo_login_rate_limit_per_hour == 5
+
+
+def test_demo_login_is_rate_limited_per_client_ip(
+    make_auth_client: MakeClient, db_session: Session
+) -> None:
+    client = make_auth_client(demo_login_rate_limit_per_hour=2, trusted_proxy_hops=1)
+    first_ip = {"X-Forwarded-For": "203.0.113.7"}
+
+    allowed = []
+    for _ in range(2):
+        client.cookies.clear()
+        allowed.append(client.post("/api/auth/demo-login", headers=first_ip).status_code)
+    client.cookies.clear()
+    blocked = client.post("/api/auth/demo-login", headers=first_ip)
+    client.cookies.clear()
+    other_ip = client.post("/api/auth/demo-login", headers={"X-Forwarded-For": "198.51.100.9"})
+
+    assert allowed == [200, 200]
+    assert blocked.status_code == 429
+    assert blocked.json() == {
+        "error": {"code": "rate_limited", "message": "Too many demo sign-ins. Try again later."}
+    }
+    assert SESSION_COOKIE_NAME not in _set_cookies(blocked)
+    assert other_ip.status_code == 200
+    assert len(db_session.scalars(select(UserModel)).all()) == 3
+
+
+def test_demo_login_unavailable_is_404_not_rate_limited(make_auth_client: MakeClient) -> None:
+    client = make_auth_client(**PRODUCTION, demo_login_rate_limit_per_hour=1)
+
+    statuses = [client.post("/api/auth/demo-login").status_code for _ in range(3)]
+
+    assert statuses == [404, 404, 404]
+
+
+def test_demo_user_audits_also_count_against_the_client_ip(
+    make_auth_client: MakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Signing in again as a fresh demo user does not reset the audit quota."""
+    monkeypatch.setattr(runs_router, "execute_run", lambda *args, **kwargs: None)
+    client = make_auth_client(audit_rate_limit_per_hour=2, trusted_proxy_hops=1)
+    ip = {"X-Forwarded-For": "203.0.113.7"}
+
+    def demo_audit() -> int:
+        client.cookies.clear()
+        assert client.post("/api/auth/demo-login", headers=ip).status_code == 200
+        csrf = {"X-CSRF-Token": client.cookies[CSRF_COOKIE_NAME], **ip}
+        return _create_run(client, headers=csrf).status_code
+
+    statuses = [demo_audit() for _ in range(3)]
+    client.cookies.clear()
+    guest_same_ip = _create_run(client, headers=ip)
+    guest_other_ip = _create_run(client, headers={"X-Forwarded-For": "198.51.100.9"})
+
+    assert statuses == [201, 201, 429]
+    assert guest_same_ip.status_code == 429
+    assert guest_other_ip.status_code == 201
+
+
+def test_google_user_audits_are_not_limited_by_the_client_ip(
+    make_auth_client: MakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only demo users share the IP quota; real accounts keep their own."""
+    monkeypatch.setattr(runs_router, "execute_run", lambda *args, **kwargs: None)
+    client = make_auth_client(audit_rate_limit_per_hour=1, trusted_proxy_hops=1)
+    ip = {"X-Forwarded-For": "203.0.113.7"}
+    assert _create_run(client, headers=ip).status_code == 201  # guest uses the IP quota
+    token = issue_session_token(
+        TEST_SESSION_SECRET,
+        user_id=UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+        email=GOOGLE_EMAIL,
+        name=None,
+        picture_url=None,
+        demo=False,
+    )
+
+    response = _create_run(client, headers={"Authorization": f"Bearer {token}", **ip})
+
+    assert response.status_code == 201
+
+
 # -------------------------------------------------------------------- /me
 
 

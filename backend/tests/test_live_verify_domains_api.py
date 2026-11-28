@@ -315,3 +315,105 @@ def test_guest_run_uses_guest_token_for_host(
         },
     )
     assert run_calls[-1]["domain_token"] == guest["token"]
+
+
+# ------------------------------------------------------------- rate limits
+
+
+@pytest.fixture
+def make_limited_client(
+    settings_factory: SettingsFactory, db_session: Session, tmp_path: Path
+) -> Callable[..., TestClient]:
+    def build(**overrides: Any) -> TestClient:
+        settings = settings_factory(
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            artifact_dir=tmp_path / "artifacts",
+            session_secret=TEST_SESSION_SECRET,
+            trusted_proxy_hops=1,
+            **overrides,
+        )
+        app = create_app(settings)
+        app.dependency_overrides[get_db] = lambda: db_session
+        return TestClient(app, raise_server_exceptions=False)
+
+    return build
+
+
+def _check(client: TestClient, headers: dict[str, str]) -> Any:
+    return client.post(
+        "/api/domains/verification/check",
+        json={"url": "https://nothing.example.com/"},
+        headers=headers,
+    )
+
+
+def _assert_rate_limited(response: Any) -> None:
+    assert response.status_code == 429
+    assert response.json() == {
+        "error": {
+            "code": "rate_limited",
+            "message": "Too many domain verification requests. Try again later.",
+        }
+    }
+
+
+def test_domain_rate_limits_default_to_thirty_per_hour(settings_factory: SettingsFactory) -> None:
+    settings = settings_factory()
+    assert settings.domain_token_rate_limit_per_hour == 30
+    assert settings.domain_check_rate_limit_per_hour == 30
+
+
+def test_token_issue_is_rate_limited_per_user(
+    make_limited_client: Callable[..., TestClient],
+) -> None:
+    client = make_limited_client(domain_token_rate_limit_per_hour=2)
+    ip = {"X-Forwarded-For": "203.0.113.7"}
+    user_a = {**_bearer(USER_A), **ip}
+
+    statuses = [_issue(client, "https://shop.example.com/", user_a).status_code for _ in range(2)]
+    blocked = _issue(client, "https://shop.example.com/", user_a)
+
+    assert statuses == [200, 200]
+    _assert_rate_limited(blocked)
+    # Keyed by user, not by the shared IP: another user and a guest still pass.
+    assert _issue(client, "https://shop.example.com/", {**_bearer(USER_B), **ip}).status_code == 200
+    assert _issue(client, "https://shop.example.com/", ip).status_code == 200
+
+
+def test_check_is_rate_limited_per_guest_ip(
+    make_limited_client: Callable[..., TestClient],
+) -> None:
+    client = make_limited_client(domain_check_rate_limit_per_hour=2)
+    ip = {"X-Forwarded-For": "203.0.113.7"}
+
+    statuses = [_check(client, ip).status_code for _ in range(2)]
+    blocked = _check(client, ip)
+
+    assert statuses == [200, 200]
+    _assert_rate_limited(blocked)
+    assert _check(client, {"X-Forwarded-For": "198.51.100.9"}).status_code == 200
+    assert _check(client, {**_bearer(USER_A), **ip}).status_code == 200
+
+
+def test_check_and_issue_have_separate_limits(
+    make_limited_client: Callable[..., TestClient],
+) -> None:
+    client = make_limited_client(
+        domain_token_rate_limit_per_hour=1, domain_check_rate_limit_per_hour=1
+    )
+    ip = {"X-Forwarded-For": "203.0.113.7"}
+
+    assert _issue(client, "https://shop.example.com/", ip).status_code == 200
+    _assert_rate_limited(_issue(client, "https://shop.example.com/", ip))
+    assert _check(client, ip).status_code == 200
+    _assert_rate_limited(_check(client, ip))
+
+
+def test_invalid_payload_does_not_use_the_quota(
+    make_limited_client: Callable[..., TestClient],
+) -> None:
+    client = make_limited_client(domain_token_rate_limit_per_hour=1)
+    ip = {"X-Forwarded-For": "203.0.113.7"}
+
+    assert _issue(client, "not a url", ip).status_code == 422
+    assert _issue(client, "https://shop.example.com/", ip).status_code == 200

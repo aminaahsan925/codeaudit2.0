@@ -153,6 +153,62 @@ def _scanner_env() -> dict[str, str]:
     return env
 
 
+# git -c options applied to every git process we start or a scanner starts
+# (gitleaks runs `git log` in the clone, semgrep runs `git ls-files`): no
+# hooks from anywhere, symlinks become plain files, no credential helper,
+# no fsmonitor command. clone_repo passes them as `-c`; scanners cannot
+# take extra git flags, so git_isolated_env() also sets them through
+# GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, which git reads
+# with the same priority as `-c` (above any repo-local config).
+GIT_ISOLATION_CONFIG: tuple[tuple[str, str], ...] = (
+    ("core.hooksPath", os.devnull),
+    ("core.symlinks", "false"),
+    ("core.fsmonitor", "false"),
+    ("credential.helper", ""),
+)
+
+# Fixed git env vars that keep the server's git setup out of every git process.
+_GIT_ISOLATION_VARS: dict[str, str] = {
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ASKPASS": "",
+    "GIT_LFS_SKIP_SMUDGE": "1",
+}
+
+
+def git_isolated_env() -> dict[str, str]:
+    """The scanners' minimal env plus git isolation.
+
+    Used for git clone (code_input) and for every scanner subprocess, since
+    scanners run git inside the cloned tree. GIT_CONFIG_NOSYSTEM and
+    GIT_CONFIG_GLOBAL keep the server's git config (credential helpers, URL
+    rewrites, hooks paths) out; GIT_TERMINAL_PROMPT and an empty
+    GIT_ASKPASS make git fail fast instead of prompting; the
+    GIT_CONFIG_COUNT entries apply GIT_ISOLATION_CONFIG. Windows also needs
+    SYSTEMROOT, or git cannot open a network socket.
+    """
+    env = _scanner_env()
+    env.update(_GIT_ISOLATION_VARS)
+    env["GIT_CONFIG_COUNT"] = str(len(GIT_ISOLATION_CONFIG))
+    for index, (key, value) in enumerate(GIT_ISOLATION_CONFIG):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    if os.name == "nt":
+        system_root = os.environ.get("SYSTEMROOT")
+        if system_root:
+            env["SYSTEMROOT"] = system_root
+    return env
+
+
+def git_isolated_env_names() -> frozenset[str]:
+    """Every variable name git_isolated_env() may add on top of _scanner_env()."""
+    names = set(_GIT_ISOLATION_VARS) | {"GIT_CONFIG_COUNT", "SYSTEMROOT"}
+    for index in range(len(GIT_ISOLATION_CONFIG)):
+        names |= {f"GIT_CONFIG_KEY_{index}", f"GIT_CONFIG_VALUE_{index}"}
+    return frozenset(names)
+
+
 def _run(
     command: list[str], timeout: int, cwd: Path | None = None
 ) -> tuple[int | None, str, str, bool]:
@@ -163,9 +219,10 @@ def _run(
     HOME is the server-owned scanner dir (see _scanner_home), so a
     scanner can neither read the server's real home (git config,
     credentials) nor write anything there, and its caches stay warm
-    between runs.
+    between runs. Scanners run git in the scanned tree, so the env also
+    carries the git isolation of git_isolated_env (same as git clone).
     """
-    env = _scanner_env()
+    env = git_isolated_env()
     try:
         # The command is a resolved tool binary plus fixed flags; the
         # scanned tree path is one argument, never a shell command

@@ -39,7 +39,8 @@ export interface paths {
         /**
          * Demo sign-in (no Google account)
          * @description Sign in as a brand-new, clearly-labelled demo user. Sets the session
-         *     and CSRF cookies; the session token is never in the body.
+         *     and CSRF cookies; the session token is never in the body. Limited per
+         *     client IP (429 rate_limited when over).
          */
         post: operations["demo_login_api_auth_demo_login_post"];
         delete?: never;
@@ -863,6 +864,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     google_callback_api_auth_google_callback_get: {
@@ -1050,6 +1060,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     check_verification_api_domains_verification_check_post: {
@@ -1094,6 +1113,15 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

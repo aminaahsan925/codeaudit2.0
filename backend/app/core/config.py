@@ -97,6 +97,13 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
     audit_rate_limit_per_hour: int = Field(default=10, gt=0)
+    # Demo sign-ins per hour per client IP. Each one creates a fresh user, so
+    # without this a script could mint users to dodge the audit limit.
+    demo_login_rate_limit_per_hour: int = Field(default=5, gt=0)
+    # Domain verification calls per hour per caller (user, else client IP).
+    # Each check does a DNS lookup and an outbound fetch.
+    domain_token_rate_limit_per_hour: int = Field(default=30, gt=0)
+    domain_check_rate_limit_per_hour: int = Field(default=30, gt=0)
     # Google sign-in (all optional: the app runs fully without them, with
     # guest runs and demo sign-in instead). See docs/google-signin-setup.md.
     google_client_id: str | None = None
@@ -293,8 +300,9 @@ def settings_from_values(**values: Any) -> Settings:
 #   API_AUTH_TOKEN        must be unset
 #   GOOGLE_CLIENT_ID and  all-or-nothing: if either one (or GOOGLE_REDIRECT_URI)
 #   GOOGLE_CLIENT_SECRET  is set, both must be set
-#   GOOGLE_REDIRECT_URI   optional; when set, an https URL. When unset it is
-#                         FRONTEND_URL + /api/auth/google/callback
+#   GOOGLE_REDIRECT_URI   optional; when set, an https URL on the FRONTEND_URL
+#                         origin with path /api/auth/google/callback (no query).
+#                         When unset it is FRONTEND_URL + /api/auth/google/callback
 #   DEMO_LOGIN_ENABLED    optional
 #
 # A variable set to only whitespace counts as unset.
@@ -402,12 +410,56 @@ def _check_google(problems: Problems, inputs: _ProductionInputs) -> None:
         _add(problems, "GOOGLE_CLIENT_ID", f"missing; {_GOOGLE_PAIR_HINT}")
     if wants_google and not inputs.google_client_secret:
         _add(problems, "GOOGLE_CLIENT_SECRET", f"missing; {_GOOGLE_PAIR_HINT}")
-    if inputs.google_redirect_uri and not _is_https_url(inputs.google_redirect_uri):
+    redirect_uri = inputs.google_redirect_uri
+    if not redirect_uri:
+        return
+    if not _is_https_url(redirect_uri):
         _add(
             problems,
             "GOOGLE_REDIRECT_URI",
             f"must be an https:// URL, or unset to use FRONTEND_URL + {GOOGLE_CALLBACK_PATH}",
         )
+        return
+    frontend_url = inputs.frontend_url
+    # A bad FRONTEND_URL is reported on its own; the origin rule needs a good one.
+    if (
+        frontend_url
+        and _is_https_origin(frontend_url)
+        and not _is_frontend_callback(redirect_uri, frontend_url)
+    ):
+        _add(
+            problems,
+            "GOOGLE_REDIRECT_URI",
+            f"must be FRONTEND_URL + {GOOGLE_CALLBACK_PATH} (same origin, that path, "
+            "no query), or unset to use exactly that",
+        )
+
+
+def _origin_parts(value: str) -> tuple[str, str, int] | None:
+    """(scheme, host, port) with the default port filled in, or None."""
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname or parts.username is not None or parts.password is not None:
+        return None
+    scheme = parts.scheme.lower()
+    default_port = 443 if scheme == "https" else 80
+    return scheme, parts.hostname.lower().rstrip("."), port or default_port
+
+
+def _is_frontend_callback(redirect_uri: str, frontend_url: str) -> bool:
+    """True when the redirect URI is the frontend origin plus the callback path.
+
+    Google sends the authorization code to this URI, so any other origin
+    or path would hand codes to a server we do not control.
+    """
+    redirect_origin = _origin_parts(redirect_uri)
+    if redirect_origin is None or redirect_origin != _origin_parts(frontend_url):
+        return False
+    parts = urlsplit(redirect_uri)
+    return parts.path == GOOGLE_CALLBACK_PATH and not parts.query and not parts.fragment
 
 
 def _production_problems(inputs: _ProductionInputs, *, check_api_token: bool = True) -> Problems:

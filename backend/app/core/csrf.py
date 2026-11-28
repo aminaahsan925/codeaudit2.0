@@ -6,14 +6,21 @@ header. A cross-site page can make the browser send cookies but can neither
 read the cookie nor set a custom header, so a matching header proves the
 request came from our own pages.
 
-Rules, applied only to POST, PUT, PATCH and DELETE that carry the session
-cookie (requests without it, such as guest audits and API clients using a
-Bearer header, are not cookie-authenticated and pass through):
+Rules, applied to POST, PUT, PATCH and DELETE:
 
-1. If an `Origin` header is present it must be one we trust: a configured
-   CORS origin, the frontend origin, or the API's own origin. Otherwise 403.
-2. The `X-CSRF-Token` header must equal the `launchaudit_csrf` cookie
-   (constant-time). Otherwise 403.
+1. Every such request: if an `Origin` header is present it must be one we
+   trust (a configured CORS origin, the frontend origin, or the API's own
+   origin), with or without a session cookie. Otherwise 403. This stops
+   login CSRF: a cross-site form POST to `/api/auth/demo-login` carries no
+   session cookie but would otherwise sign the victim's browser in to an
+   account the attacker created. Requests with no `Origin` header (curl,
+   server-side callers, API clients using a Bearer header) pass this rule.
+   Browser requests through the Next.js proxy carry Origin = FRONTEND_URL,
+   which is trusted.
+2. Only requests carrying the session cookie: the `X-CSRF-Token` header
+   must equal the `launchaudit_csrf` cookie (constant-time). Otherwise 403.
+   Requests without the cookie (guest audits, Bearer API clients) are not
+   cookie-authenticated and skip this rule.
 
 Rejections use the standard envelope with code `csrf_failed`. The middleware
 is pure ASGI and reads settings from the app (`app.state.settings`), so it
@@ -55,7 +62,7 @@ def normalise_origin(value: str) -> str | None:
 
 
 def trusted_origins(cors_origins: list[str], frontend_url: str) -> frozenset[str]:
-    """The origins allowed to make state-changing cookie requests."""
+    """The origins allowed to make state-changing requests."""
     origins = {normalise_origin(origin) for origin in [*cors_origins, frontend_url]}
     return frozenset(origin for origin in origins if origin is not None)
 
@@ -75,7 +82,8 @@ def csrf_failed_response(message: str = _MISMATCH_MESSAGE) -> JSONResponse:
 
 
 class CSRFMiddleware:
-    """Reject cookie-authenticated, state-changing requests without proof of origin."""
+    """Reject cross-site state-changing requests, and cookie-authenticated
+    ones without the CSRF token."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -86,14 +94,14 @@ class CSRFMiddleware:
             return
 
         headers = Headers(scope=scope)
-        cookies = cookie_parser(headers.get("cookie", ""))
-        if not cookies.get(SESSION_COOKIE_NAME):
-            await self.app(scope, receive, send)
-            return
-
         origin = headers.get("origin")
         if origin is not None and not self._origin_allowed(scope, headers, origin):
             await csrf_failed_response(_ORIGIN_MESSAGE)(scope, receive, send)
+            return
+
+        cookies = cookie_parser(headers.get("cookie", ""))
+        if not cookies.get(SESSION_COOKIE_NAME):
+            await self.app(scope, receive, send)
             return
 
         if not constant_time_equals(headers.get(CSRF_HEADER_NAME), cookies.get(CSRF_COOKIE_NAME)):
