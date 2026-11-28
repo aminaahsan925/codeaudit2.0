@@ -11,7 +11,11 @@ import { RunStatusBadge } from "@/components/run-status-badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { VerdictBadge } from "@/components/verdict-badge";
-import { useRunsHistory, type HistoryEntry } from "@/hooks/use-runs-history";
+import {
+  useRunsHistory,
+  type AccountRunsProblem,
+  type HistoryEntry,
+} from "@/hooks/use-runs-history";
 import type { AuditRun } from "@/lib/api";
 import { formatDateTime } from "@/lib/dates";
 import { RUN_STATUS_LABEL, VERDICT_LABEL, formatRiskScore, isActiveRunStatus } from "@/lib/report";
@@ -38,11 +42,11 @@ const CELL = {
   chevron: "hidden md:col-start-6 md:row-start-1 md:block",
 } as const;
 
-function DateCell({ iso }: { iso: string }) {
+function DateCell({ iso }: { iso: string | null }) {
   const label = formatDateTime(iso);
   return (
     <span className={cn(CELL.date, "text-xs text-muted-foreground tabular-nums md:text-sm")}>
-      {label ? <time dateTime={iso}>{label}</time> : null}
+      {label && iso ? <time dateTime={iso}>{label}</time> : null}
     </span>
   );
 }
@@ -85,13 +89,12 @@ function describeRun(run: AuditRun, date: string | null): string {
 }
 
 function LoadedRow({ entry, run }: { entry: HistoryEntry; run: AuditRun }) {
-  const { stored } = entry;
   const descriptionId = useId();
   const succeeded = run.status === "succeeded";
   const href = succeeded ? `/reports/${run.id}` : `/audits/${run.id}`;
   const label = succeeded
-    ? `View the Launch Report for ${stored.projectName}`
-    : `Follow the audit for ${stored.projectName}`;
+    ? `View the Launch Report for ${entry.projectName}`
+    : `Follow the audit for ${entry.projectName}`;
 
   return (
     <li>
@@ -105,10 +108,10 @@ function LoadedRow({ entry, run }: { entry: HistoryEntry; run: AuditRun }) {
           "group outline-none transition-colors hover:bg-sunken/70 focus-visible:bg-sunken/70 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring",
         )}
       >
-        <span className={cn(CELL.name, "truncate font-medium")}>{stored.projectName}</span>
+        <span className={cn(CELL.name, "truncate font-medium")}>{entry.projectName}</span>
         <VerdictCell run={run} />
         <ScoreCell run={run} />
-        <DateCell iso={stored.createdAt} />
+        <DateCell iso={entry.createdAt} />
         <span className={CELL.status}>
           <RunStatusBadge status={run.status} />
         </span>
@@ -120,7 +123,7 @@ function LoadedRow({ entry, run }: { entry: HistoryEntry; run: AuditRun }) {
           )}
         />
         <span id={descriptionId} className="sr-only">
-          {describeRun(run, formatDateTime(stored.createdAt))}
+          {describeRun(run, formatDateTime(entry.createdAt))}
         </span>
       </Link>
     </li>
@@ -128,19 +131,20 @@ function LoadedRow({ entry, run }: { entry: HistoryEntry; run: AuditRun }) {
 }
 
 function UnloadableRow({ entry }: { entry: HistoryEntry }) {
-  const { stored } = entry;
   return (
     <li className={cn(ROW_GRID, ROW_HEIGHT)}>
-      <span className={cn(CELL.name, "truncate font-medium")}>{stored.projectName}</span>
+      <span className={cn(CELL.name, "truncate font-medium")}>{entry.projectName}</span>
       <p className="col-span-2 col-start-1 row-start-2 flex min-w-0 items-center gap-2 text-sm text-muted-foreground md:col-span-3 md:col-start-2 md:row-start-1">
         <TriangleAlert aria-hidden="true" className="size-4 shrink-0 text-sev-high" />
         <span className="truncate">This run could not be loaded.</span>
       </p>
-      <span className={cn(CELL.status, "md:col-span-2 md:justify-self-end")}>
-        <Button type="button" variant="ghost" size="sm" onClick={() => removeStoredRun(stored.id)}>
-          Remove from history
-        </Button>
-      </span>
+      {entry.isLocal ? (
+        <span className={cn(CELL.status, "md:col-span-2 md:justify-self-end")}>
+          <Button type="button" variant="ghost" size="sm" onClick={() => removeStoredRun(entry.id)}>
+            Remove from history
+          </Button>
+        </span>
+      ) : null}
     </li>
   );
 }
@@ -171,7 +175,7 @@ function PendingRow({ name }: { name?: string }) {
 
 function HistoryRow({ entry }: { entry: HistoryEntry }) {
   if (entry.isError) return <UnloadableRow entry={entry} />;
-  if (entry.isLoading || !entry.run) return <PendingRow name={entry.stored.projectName} />;
+  if (entry.isLoading || !entry.run) return <PendingRow name={entry.projectName} />;
   return <LoadedRow entry={entry} run={entry.run} />;
 }
 
@@ -201,18 +205,90 @@ function ReportsTable({ children, busy = false }: { children: ReactNode; busy?: 
 const INTRO = "Every audit you run produces a Launch Report you can come back to.";
 
 /**
- * Report history: the runs this browser created, newest first, each with
- * its live status. The list comes from localStorage because the API's run
- * list needs a bearer token and this build has no login; a run stays
- * reachable from its link on any device.
+ * Shown above the list when the account's runs did not load. The browser's
+ * own runs still show, so this is a quiet notice, not a page error.
+ */
+function AccountNotice({
+  problem,
+  onRetry,
+}: {
+  problem: Exclude<AccountRunsProblem, null>;
+  onRetry: () => void;
+}) {
+  return (
+    <div
+      role="status"
+      className="flex flex-col items-start gap-3 rounded-xl border bg-card px-4 py-3 text-sm sm:flex-row sm:items-center"
+    >
+      <p className="flex min-w-0 flex-1 items-start gap-2">
+        <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-sev-high" />
+        <span>
+          {problem === "signed-out"
+            ? "Your session has ended, so only audits run in this browser are listed. Sign in again to see your account's reports."
+            : "Your account's reports could not be loaded, so only audits run in this browser are listed."}
+        </span>
+      </p>
+      {problem === "signed-out" ? (
+        <ButtonLink href="/sign-in" variant="outline" size="sm" className="shrink-0">
+          Sign in again
+        </ButtonLink>
+      ) : (
+        <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={onRetry}>
+          Try again
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function SourceNote({
+  isSignedIn,
+  includesAccount,
+}: {
+  isSignedIn: boolean;
+  includesAccount: boolean;
+}) {
+  // Signed in but the account list failed: the notice above already says so.
+  if (isSignedIn && !includesAccount) return null;
+  if (includesAccount) {
+    return (
+      <p className="max-w-prose text-sm text-muted-foreground">
+        Listing the audits saved to your account and any run in this browser. Each run stays
+        reachable from its link on any device.
+      </p>
+    );
+  }
+  return (
+    <p className="max-w-prose text-sm text-muted-foreground">
+      Only audits run in this browser are listed.{" "}
+      <Link
+        href="/sign-in"
+        className="font-medium text-foreground underline underline-offset-4 hover:text-brand-fg"
+      >
+        Sign in
+      </Link>{" "}
+      to see the audits saved to your account.
+    </p>
+  );
+}
+
+/**
+ * Report history, newest first, each run with its live status. Signed out:
+ * the runs this browser created (localStorage). Signed in: those merged
+ * with the account's runs from GET /api/runs. A run stays reachable from
+ * its link on any device.
  */
 export function ReportsHistory() {
-  const { entries } = useRunsHistory();
+  const { entries, isSignedIn, includesAccount, accountProblem, retryAccount } = useRunsHistory();
+  const notice = accountProblem ? (
+    <AccountNotice problem={accountProblem} onRetry={retryAccount} />
+  ) : null;
 
   if (entries !== null && entries.length === 0) {
     return (
       <div className="container-page flex flex-col gap-8 py-10 sm:py-14">
         <PageHeader title="Reports">{INTRO}</PageHeader>
+        {notice}
         <EmptyState
           icon={ClipboardList}
           title="No reports yet"
@@ -226,8 +302,9 @@ export function ReportsHistory() {
           }
         >
           <p>
-            Each audit you run in this browser is listed here with its verdict, risk score and
-            date.
+            {includesAccount
+              ? "Each audit you run is listed here with its verdict, risk score and date."
+              : "Each audit you run in this browser is listed here with its verdict, risk score and date."}
           </p>
         </EmptyState>
       </div>
@@ -241,6 +318,7 @@ export function ReportsHistory() {
         <ButtonLink href="/audits/new">Run an audit</ButtonLink>
       </div>
       <div className="flex flex-col gap-3">
+        {notice}
         {entries === null ? (
           <ReportsTable busy>
             <PendingRow />
@@ -250,14 +328,11 @@ export function ReportsHistory() {
         ) : (
           <ReportsTable>
             {entries.map((entry) => (
-              <HistoryRow key={entry.stored.id} entry={entry} />
+              <HistoryRow key={entry.id} entry={entry} />
             ))}
           </ReportsTable>
         )}
-        <p className="max-w-prose text-sm text-muted-foreground">
-          Only audits run in this browser are listed. Each run stays reachable from its link on any
-          device.
-        </p>
+        {entries === null ? null : <SourceNote isSignedIn={isSignedIn} includesAccount={includesAccount} />}
       </div>
     </div>
   );

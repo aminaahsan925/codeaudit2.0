@@ -17,7 +17,10 @@ export type {
   SessionResponse,
   UserResponse,
 } from "./auth";
+export { checkDomainVerification, requestDomainVerification } from "./domains";
+export type { DomainVerificationStatus, DomainVerificationTicket } from "./domains";
 export { createRun, getRun, rerunRun, CREATE_RUN_TIMEOUT_MS } from "./runs";
+export { listRuns } from "./runs-list";
 export type {
   AuditRun,
   AuditRunStatus,

@@ -28,8 +28,28 @@ async function mockHealthOk(page: Page) {
   );
 }
 
+/**
+ * The app shell sets data-shortcuts-ready on <html> once its keyboard
+ * listener is registered (after hydration). A shortcut pressed before that
+ * reaches no listener, so wait for the flag instead of sleeping.
+ */
+async function waitForShortcuts(page: Page) {
+  await expect(page.locator("html")).toHaveAttribute("data-shortcuts-ready", "", {
+    timeout: 15_000,
+  });
+}
+
 test.beforeEach(async ({ page }) => {
   await page.emulateMedia({ colorScheme: "light" });
+  // Signed out by default, so no test depends on a backend being up.
+  await page.route("**/api/auth/me", (route) =>
+    route.fulfill({
+      status: 401,
+      contentType: "application/json",
+      headers: corsHeaders(route.request()),
+      body: JSON.stringify({ error: { code: "unauthorized", message: "Not signed in." } }),
+    }),
+  );
 });
 
 test.describe("landing page", () => {
@@ -132,6 +152,7 @@ test.describe("navigation", () => {
   test("command palette opens with the keyboard and navigates", async ({ page }) => {
     await mockHealthOk(page);
     await page.goto("/audits/new");
+    await waitForShortcuts(page);
 
     await page.keyboard.press("ControlOrMeta+k");
     const dialog = page.getByRole("dialog", { name: "Search" });
@@ -142,7 +163,8 @@ test.describe("navigation", () => {
     await input.fill("reports");
     await page.keyboard.press("Enter");
 
-    await expect(page).toHaveURL(/\/reports$/);
+    // The reports route compiles on first hit in dev; allow extra time.
+    await expect(page).toHaveURL(/\/reports$/, { timeout: 15_000 });
     await expect(dialog).toBeHidden();
   });
 
@@ -164,6 +186,23 @@ test.describe("navigation", () => {
       await expect(page.getByRole("heading", { level: 1, name: "Reports" })).toBeVisible();
       await expect(page.getByRole("dialog")).toBeHidden();
     });
+  });
+});
+
+test.describe("unknown pages", () => {
+  test("answer 404 with a clear title and a way back", async ({ page }) => {
+    await mockHealthOk(page);
+    const response = await page.goto("/this-page-does-not-exist");
+
+    expect(response?.status()).toBe(404);
+    await expect(page).toHaveTitle("Page not found | LaunchAudit");
+    await expect(page.getByRole("heading", { level: 1, name: "Page not found" })).toBeVisible();
+    await expect(page.getByRole("main").getByRole("link", { name: "View reports" })).toHaveAttribute(
+      "href",
+      "/reports",
+    );
+    // Signed out: the shell still offers Sign in.
+    await expect(page.getByRole("banner").getByRole("link", { name: "Sign in" })).toBeVisible();
   });
 });
 

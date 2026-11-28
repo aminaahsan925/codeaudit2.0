@@ -91,16 +91,16 @@ function PaletteBody({
       },
       { id: "help", group: "actions", label: "Help", keywords: "faq questions support", icon: CircleHelp, run: go("/#faq") },
     ];
-    const recent: Command[] = (entries ?? []).slice(0, MAX_RECENT).map(({ stored, run }) => {
+    const recent: Command[] = (entries ?? []).slice(0, MAX_RECENT).map(({ id, projectName, createdAt, run }) => {
       const status = run ? RUN_STATUS_LABEL[run.status] : null;
-      const date = formatDateTime(stored.createdAt);
+      const date = formatDateTime(createdAt);
       return {
-        id: `run-${stored.id}`,
+        id: `run-${id}`,
         group: "recent",
-        label: stored.projectName,
+        label: projectName,
         hint: [status, date].filter(Boolean).join(", ") || undefined,
         icon: FileText,
-        run: go(run?.status === "succeeded" ? `/reports/${stored.id}` : `/audits/${stored.id}`),
+        run: go(run?.status === "succeeded" ? `/reports/${id}` : `/audits/${id}`),
       };
     });
     return [...actions, ...recent];

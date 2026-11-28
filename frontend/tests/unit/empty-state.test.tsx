@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { Inbox } from "lucide-react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import NewAuditPage from "@/app/(app)/audits/new/page";
 import ReportsPage from "@/app/(app)/reports/page";
@@ -12,6 +12,8 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/",
   useRouter: () => ({ push: vi.fn() }),
 }));
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("EmptyState", () => {
   it("renders an h2 title, body and actions by default", () => {
@@ -47,11 +49,21 @@ describe("EmptyState", () => {
 });
 
 describe("empty pages", () => {
-  it("/reports shows its page and empty-state headings", () => {
+  it("/reports shows its page and empty-state headings", async () => {
+    // Signed out, nothing stored: the empty state shows once sign-in state is known.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ error: { code: "unauthorized", message: "Not signed in." } }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
     renderWithQueryClient(<ReportsPage />);
     expect(screen.getByRole("heading", { level: 1, name: "Reports" })).toBeInTheDocument();
     expect(
-      screen.getByRole("heading", { level: 2, name: "No reports yet" }),
+      await screen.findByRole("heading", { level: 2, name: "No reports yet" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Run an audit" })).toHaveAttribute(
       "href",

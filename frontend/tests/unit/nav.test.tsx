@@ -6,7 +6,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Breadcrumbs } from "@/components/shell/breadcrumbs";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { MobileNav } from "@/components/shell/mobile-nav";
-import { ShellProvider, SIDEBAR_STORAGE_KEY } from "@/components/shell/shell-context";
+import {
+  SHORTCUTS_READY_ATTRIBUTE,
+  ShellProvider,
+  SIDEBAR_STORAGE_KEY,
+} from "@/components/shell/shell-context";
 import { Sidebar } from "@/components/shell/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RunsHistory } from "@/hooks/use-runs-history";
@@ -14,7 +18,14 @@ import { getBreadcrumbs, isActivePath } from "@/lib/nav";
 
 const pathname = vi.hoisted(() => ({ value: "/" }));
 const push = vi.hoisted(() => vi.fn());
-const history = vi.hoisted(() => ({ value: { entries: [] } as RunsHistory }));
+const emptyHistory = (): RunsHistory => ({
+  entries: [],
+  isSignedIn: false,
+  includesAccount: false,
+  accountProblem: null,
+  retryAccount: () => {},
+});
+const history = vi.hoisted(() => ({ value: null as unknown as RunsHistory }));
 
 vi.mock("next/navigation", () => ({
   usePathname: () => pathname.value,
@@ -42,7 +53,7 @@ function renderInShell(ui: ReactElement) {
 beforeEach(() => {
   pathname.value = "/";
   push.mockReset();
-  history.value = { entries: [] };
+  history.value = emptyHistory();
   window.localStorage.clear();
 });
 
@@ -239,9 +250,13 @@ describe("CommandPalette", () => {
 
   it("opens with / and lists recent reports", async () => {
     history.value = {
+      ...emptyHistory(),
       entries: [
         {
-          stored: { id: "run_1", projectName: "Acme shop", createdAt: "2026-11-20T10:00:00Z" },
+          id: "run_1",
+          projectName: "Acme shop",
+          createdAt: "2026-11-20T10:00:00Z",
+          isLocal: true,
           run: undefined,
           isLoading: true,
           isError: false,
@@ -274,5 +289,21 @@ describe("CommandPalette", () => {
 
     await user.keyboard("{Escape}");
     await vi.waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+});
+
+describe("ShellProvider shortcuts", () => {
+  it("flags <html> while its keyboard shortcuts are listening", () => {
+    const root = document.documentElement;
+    const first = renderInShell(<p>one</p>);
+    expect(root).toHaveAttribute(SHORTCUTS_READY_ATTRIBUTE);
+
+    // A second shell (the 404 page's) mounting and unmounting keeps the flag.
+    const second = renderInShell(<p>two</p>);
+    second.unmount();
+    expect(root).toHaveAttribute(SHORTCUTS_READY_ATTRIBUTE);
+
+    first.unmount();
+    expect(root).not.toHaveAttribute(SHORTCUTS_READY_ATTRIBUTE);
   });
 });

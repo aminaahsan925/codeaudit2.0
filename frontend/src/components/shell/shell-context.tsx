@@ -50,6 +50,23 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
+/**
+ * `data-shortcuts-ready` on <html> while a shell's keyboard shortcuts are
+ * listening. Before hydration nothing listens, so a Ctrl/Cmd+K pressed
+ * then does nothing; end-to-end tests wait for this attribute before
+ * pressing shortcuts. Counted, so a shell unmounting while another is
+ * mounted (route change to the 404 page) keeps the flag.
+ */
+export const SHORTCUTS_READY_ATTRIBUTE = "data-shortcuts-ready";
+let shortcutListeners = 0;
+
+function markShortcutsReady(delta: 1 | -1): void {
+  shortcutListeners = Math.max(0, shortcutListeners + delta);
+  const root = document.documentElement;
+  if (shortcutListeners > 0) root.setAttribute(SHORTCUTS_READY_ATTRIBUTE, "");
+  else root.removeAttribute(SHORTCUTS_READY_ATTRIBUTE);
+}
+
 interface ShellState {
   /** Sidebar shown as an icon rail. Always false on the server render. */
   collapsed: boolean;
@@ -98,7 +115,11 @@ export function ShellProvider({ children }: { children: ReactNode }) {
       }
     }
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    markShortcutsReady(1);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      markShortcutsReady(-1);
+    };
   }, []);
 
   const value = useMemo<ShellState>(
