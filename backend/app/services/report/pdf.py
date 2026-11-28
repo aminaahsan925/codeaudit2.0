@@ -84,6 +84,10 @@ def render_report_pdf(report: ReportResponse) -> bytes:
     risk_text = f"{run.risk_score} / 10" if run.risk_score is not None else "Not scored yet"
     story.append(Paragraph(f"Verdict: <b>{_text(verdict)}</b>", body_style))
     story.append(Paragraph(f"Risk score: <b>{_text(risk_text)}</b>", body_style))
+    if report.verdict_reason:
+        story.append(Paragraph(_text(report.verdict_reason), body_style))
+    for note in report.coverage_notes:
+        story.append(Paragraph(f"<b>{_text(note)}</b>", body_style))
     story.append(
         Paragraph(
             f"Critical: {counts.get('critical', 0)} | High: {counts.get('high', 0)} | "

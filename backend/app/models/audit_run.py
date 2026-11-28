@@ -45,6 +45,14 @@ class AuditRunModel(Base):
     # True once the live domain passed ownership verification (or the target
     # was a local address with loopback checks enabled outside production).
     domain_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Last progress update or heartbeat from the runner; stale runs are failed.
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Coverage of the finished run. Skip reasons store the schema enum values.
+    code_checked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    live_checked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    live_skipped_reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    journey_ran: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    journey_skipped_reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
     findings: Mapped[list[FindingModel]] = relationship(
         back_populates="run", cascade="all, delete-orphan"

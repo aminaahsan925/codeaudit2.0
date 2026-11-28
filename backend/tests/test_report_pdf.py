@@ -99,3 +99,16 @@ def test_pdf_for_rerun_with_resolved_findings_and_journey() -> None:
 
     assert pdf.startswith(b"%PDF")
     assert len(pdf) > 500
+
+
+def test_pdf_with_coverage_notes_and_verdict_reason() -> None:
+    report = make_report(
+        run=make_run(verdict=Verdict.FIX_FIRST, risk_score=1.0),
+        coverage_notes=["Live site not checked: domain not verified"],
+        verdict_reason="Fix first: the live site was not checked (domain not verified).",
+    )
+
+    pdf = render_report_pdf(report)
+
+    assert pdf.startswith(b"%PDF")
+    assert len(pdf) > 500

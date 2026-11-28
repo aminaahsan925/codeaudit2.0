@@ -8,10 +8,34 @@ from collections.abc import Sequence
 from typing import Any
 
 from app.repositories.findings import finding_key_for
-from app.schemas.audit_run import AuditRun
+from app.schemas.audit_run import AuditRun, JourneySkippedReason, LiveSkippedReason
 from app.schemas.finding import Finding, Severity
 from app.schemas.report import JourneyStepView, ReportResponse, RerunDiff
-from app.services.report.scoring import SEVERITY_WEIGHTS
+from app.services.report.scoring import (
+    SEVERITY_WEIGHTS,
+    counts_towards_score,
+    live_check_capped_verdict,
+)
+
+LIVE_SKIPPED_NOTES: dict[LiveSkippedReason, str] = {
+    LiveSkippedReason.DOMAIN_NOT_VERIFIED: "Live site not checked: domain not verified",
+    LiveSkippedReason.LIVE_CHECKS_FAILED: (
+        "Live site not checked: the live checks could not reach or finish on the site"
+    ),
+}
+JOURNEY_SKIPPED_NOTES: dict[JourneySkippedReason, str] = {
+    JourneySkippedReason.DOMAIN_NOT_VERIFIED: "User journey not run: domain not verified",
+    JourneySkippedReason.NO_TEST_LOGIN: "User journey not run: no test login was given",
+    JourneySkippedReason.JOURNEY_FAILED: (
+        "User journey not run: the browser journey could not finish"
+    ),
+    JourneySkippedReason.NO_SHOP_SIGNUP: ("User journey not run: the app has no shop sign-up page"),
+}
+LIVE_REASON_TEXT: dict[LiveSkippedReason, str] = {
+    LiveSkippedReason.DOMAIN_NOT_VERIFIED: "domain not verified",
+    LiveSkippedReason.LIVE_CHECKS_FAILED: "the live checks could not finish",
+    LiveSkippedReason.NO_LIVE_URL: "no live URL",
+}
 
 
 def sort_fix_first(findings: Sequence[Finding]) -> list[Finding]:
@@ -65,6 +89,42 @@ def _step_view(step: dict[str, Any]) -> JourneyStepView:
     )
 
 
+def coverage_notes(run: AuditRun) -> list[str]:
+    """What the run was asked to check but did not, in plain language.
+
+    A run without a live URL gets no notes (nothing was asked of the live
+    site), and runs recorded before coverage existed have no skip reasons,
+    so they get none either.
+    """
+    if run.live_url is None:
+        return []
+    notes: list[str] = []
+    if not run.live_checked and run.live_skipped_reason in LIVE_SKIPPED_NOTES:
+        notes.append(LIVE_SKIPPED_NOTES[run.live_skipped_reason])
+    if not run.journey_ran and run.journey_skipped_reason in JOURNEY_SKIPPED_NOTES:
+        notes.append(JOURNEY_SKIPPED_NOTES[run.journey_skipped_reason])
+    return notes
+
+
+def verdict_reason(run: AuditRun) -> str | None:
+    """Why the verdict is stricter than the score alone, or None."""
+    if run.live_skipped_reason is None:
+        return None
+    capped = live_check_capped_verdict(
+        run.risk_score,
+        run.verdict,
+        live_requested=run.live_url is not None,
+        live_checked=run.live_checked,
+    )
+    if not capped:
+        return None
+    reason = LIVE_REASON_TEXT.get(run.live_skipped_reason, "not checked")
+    return (
+        f"Fix first: the live site was not checked ({reason}), so this report "
+        "cannot say the deployed app is safe to launch."
+    )
+
+
 def build_report(
     run: AuditRun,
     findings: Sequence[Finding],
@@ -95,4 +155,7 @@ def build_report(
         previous_risk_score=previous_risk,
         resolved_findings=resolved,
         score_change=score_change,
+        coverage_notes=coverage_notes(run),
+        verdict_reason=verdict_reason(run),
+        excluded_from_score=sum(1 for f in findings if not counts_towards_score(f)),
     )

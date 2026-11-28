@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from app.schemas.audit_run import AuditRun, Verdict
+from app.schemas.audit_run import AuditRun, JourneySkippedReason, LiveSkippedReason, Verdict
 from app.schemas.finding import (
     Confidence,
     Evidence,
@@ -234,3 +234,86 @@ def test_build_report_empty() -> None:
     assert report.journey_steps == []
     assert report.resolved_findings == []
     assert report.score_change is None
+
+
+# ------------------------------------------------------------- coverage
+
+
+def test_report_explains_unverified_live_site() -> None:
+    run = make_run(
+        live_url="https://shop.example.com",
+        verdict=Verdict.FIX_FIRST,
+        risk_score=1.0,
+        code_checked=True,
+        live_checked=False,
+        live_skipped_reason=LiveSkippedReason.DOMAIN_NOT_VERIFIED,
+        journey_skipped_reason=JourneySkippedReason.DOMAIN_NOT_VERIFIED,
+    )
+
+    report = build_report(run, [], None, None, None)
+
+    assert report.coverage_notes == [
+        "Live site not checked: domain not verified",
+        "User journey not run: domain not verified",
+    ]
+    assert report.verdict_reason is not None
+    assert "live site was not checked (domain not verified)" in report.verdict_reason
+    dumped = report.model_dump(mode="json")
+    assert dumped["run"]["live_checked"] is False
+    assert dumped["run"]["live_skipped_reason"] == "domain_not_verified"
+    assert dumped["run"]["journey_skipped_reason"] == "domain_not_verified"
+
+
+def test_report_has_no_verdict_reason_when_score_already_blocks_launch() -> None:
+    run = make_run(
+        live_url="https://shop.example.com",
+        verdict=Verdict.DO_NOT_LAUNCH,
+        risk_score=8.0,
+        live_skipped_reason=LiveSkippedReason.LIVE_CHECKS_FAILED,
+    )
+
+    report = build_report(run, [], None, None, None)
+
+    assert report.verdict_reason is None
+    assert report.coverage_notes[0].startswith("Live site not checked:")
+
+
+def test_report_notes_missing_test_login() -> None:
+    run = make_run(
+        live_url="https://shop.example.com",
+        verdict=Verdict.LAUNCH,
+        risk_score=0.0,
+        live_checked=True,
+        journey_skipped_reason=JourneySkippedReason.NO_TEST_LOGIN,
+    )
+
+    report = build_report(run, [], None, None, None)
+
+    assert report.coverage_notes == ["User journey not run: no test login was given"]
+    assert report.verdict_reason is None
+
+
+def test_report_without_live_url_or_legacy_run_has_no_notes() -> None:
+    no_live = make_run(
+        verdict=Verdict.LAUNCH,
+        risk_score=0.0,
+        live_skipped_reason=LiveSkippedReason.NO_LIVE_URL,
+        journey_skipped_reason=JourneySkippedReason.NO_LIVE_URL,
+    )
+    legacy = make_run(live_url="https://shop.example.com", verdict=Verdict.LAUNCH, risk_score=0.0)
+
+    for run in (no_live, legacy):
+        report = build_report(run, [], None, None, None)
+        assert report.coverage_notes == []
+        assert report.verdict_reason is None
+
+
+def test_report_keeps_test_path_findings_but_counts_them_as_excluded() -> None:
+    run = make_run(verdict=Verdict.LAUNCH, risk_score=0.0)
+    in_tests = make_finding(file="tests/test_app.py")
+    in_app = make_finding(rule_id="SQL_INJECTION", severity=Severity.HIGH, file="app.py")
+
+    report = build_report(run, [in_tests, in_app], None, None, None)
+
+    assert len(report.findings) == 2
+    assert report.excluded_from_score == 1

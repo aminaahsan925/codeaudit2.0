@@ -6,25 +6,36 @@ BackgroundTask) and opens a fresh DB session per step, so a long pipeline
 never holds a session open.
 
 Scanned code is read, never run, never imported. Clones and extracted
-trees live in a temp dir that is deleted when the run finishes, success or
-fail. Journey credentials and the domain token exist only in memory for
+trees live in a `code_workspace()` temp dir that is deleted when the run
+finishes, success or fail. Journey credentials and the domain token exist only in memory for
 the run and are never persisted.
 
 Progress: 5 running, 15 code fetched, 40 code scan done, 60 live checks
 done, 80 journey done, 85 dedupe done, 90 AI review done, 100 finished.
 On failure the status becomes failed with a safe user-facing message and
 progress stays where it was.
+
+Reliability: while the pipeline runs, a guard thread writes a heartbeat at
+least every `run_heartbeat_seconds` and fails the run once it exceeds
+`run_timeout_seconds`. The pipeline checks the guard between stages and
+stops at the next checkpoint; results that arrive after the run was failed
+are dropped (finishing is a guarded update on status "running").
+
+Coverage: the finished run records what was checked (code, live site,
+journey) and why a stage was skipped. A live URL that was given but not
+checked caps the verdict at "fix first".
 """
 
 from __future__ import annotations
 
 import ipaddress
 import logging
-import tempfile
+import threading
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -34,15 +45,22 @@ from app.core.config import Settings
 from app.db import get_sessionmaker
 from app.repositories.audit_runs import AuditRunRepository
 from app.repositories.findings import FindingRepository, finding_key_for
-from app.schemas.audit_run import AuditRun, AuditRunStatus
+from app.schemas.audit_run import AuditRun, JourneySkippedReason, LiveSkippedReason
 from app.schemas.finding import Finding, FindingStatus
 from app.services.journeys import JourneyCredentials, run_journey
 from app.services.journeys.runner import JourneyTargetBlockedError
 from app.services.live import loopback_allowed, run_live_checks_detailed, verify_domain
-from app.services.report.scoring import compute_risk, verdict_for
-from app.services.scan import dedupe_findings, run_code_scan
+from app.services.report.scoring import compute_risk, verdict_for_run
+from app.services.scan import ScanLimitError, dedupe_findings, run_code_scan
+from app.services.storage import run_artifact_dir
 
-from .code_input import CodeInputError, clone_repo, extract_zip, validate_github_url
+from .code_input import (
+    CodeInputError,
+    clone_repo,
+    code_workspace,
+    extract_zip,
+    validate_github_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +70,34 @@ ReviewFn = Callable[[list[Finding]], list[Finding] | None]
 SessionFactory = Callable[[], Session]
 
 GENERIC_FAILURE_MESSAGE = "The audit could not finish. Try running it again."
+TIMEOUT_MESSAGE = "The audit took too long and was stopped."
+TOO_LARGE_MESSAGE = (
+    "This repo is too large to scan (more than 2,000 files or 50 MB). "
+    "Upload a zip of just your app."
+)
 SKIPPED_NOT_VERIFIED = "domain not verified"
+
+# Monotonic clock for run deadlines; tests swap it to avoid real sleeps.
+_clock: Callable[[], float] = time.monotonic
+
+
+class RunTimedOutError(Exception):
+    """The run passed its time limit; stop at this checkpoint."""
+
+
+class RunAbandonedError(Exception):
+    """The run is no longer active (failed elsewhere); stop quietly."""
+
+
+@dataclass
+class Coverage:
+    """What one run actually checked, stored on the run when it finishes."""
+
+    code_checked: bool = False
+    live_checked: bool = False
+    live_skipped_reason: LiveSkippedReason | None = None
+    journey_ran: bool = False
+    journey_skipped_reason: JourneySkippedReason | None = None
 
 
 def _make_session(session_factory: SessionFactory | None) -> Session:
@@ -65,24 +110,110 @@ def _load_run(session_factory: SessionFactory | None, run_id: UUID) -> AuditRun 
         return AuditRunRepository(session).get(run_id)
 
 
-def _update_status(session_factory: SessionFactory | None, run_id: UUID, **kwargs: Any) -> None:
-    with _make_session(session_factory) as session:
-        AuditRunRepository(session).update_status(run_id, **kwargs)
-        session.commit()
+def _fail_run(session_factory: SessionFactory | None, run_id: UUID, message: str) -> bool:
+    """Mark an active run failed with a safe message, keeping its progress.
 
-
-def _fail_run(session_factory: SessionFactory | None, run_id: UUID, message: str) -> None:
-    """Mark the run failed with a safe message, keeping its progress."""
+    A run that is already failed or finished keeps its first outcome, so a
+    timeout message is never overwritten by a later generic failure.
+    """
     try:
-        _update_status(
-            session_factory,
-            run_id,
-            status=AuditRunStatus.FAILED,
-            error=message,
-            finished_at=datetime.now(UTC),
-        )
+        with _make_session(session_factory) as session:
+            failed = AuditRunRepository(session).fail_if_active(
+                run_id, error=message, finished_at=datetime.now(UTC)
+            )
+            session.commit()
+            return failed
     except Exception:  # the failure update itself failed; log and move on
         logger.exception("Audit run %s: could not record the failure.", run_id)
+        return False
+
+
+class _RunGuard:
+    """Heartbeat and time limit for one run, on a daemon thread.
+
+    The thread writes `heartbeat_at` every `run_heartbeat_seconds` and, at
+    the deadline, fails the run with TIMEOUT_MESSAGE. The pipeline calls
+    `check()` between stages to stop cooperatively. If a heartbeat finds
+    the run no longer active (a stale check failed it), the guard marks it
+    abandoned so the pipeline stops too.
+    """
+
+    def __init__(
+        self, run_id: UUID, settings: Settings, session_factory: SessionFactory | None
+    ) -> None:
+        self.run_id = run_id
+        self.session_factory = session_factory
+        self.interval = float(settings.run_heartbeat_seconds)
+        self.deadline = _clock() + settings.run_timeout_seconds
+        self._stop = threading.Event()
+        self._timed_out = threading.Event()
+        self._abandoned = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name=f"run-guard-{run_id}", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=5)
+
+    def expired(self) -> bool:
+        return self._timed_out.is_set() or _clock() >= self.deadline
+
+    def check(self) -> None:
+        """Raise if the run must stop: over its time limit, or abandoned."""
+        if self.expired():
+            raise RunTimedOutError
+        if self._abandoned.is_set():
+            raise RunAbandonedError
+
+    def _loop(self) -> None:
+        while True:
+            remaining = self.deadline - _clock()
+            if remaining <= 0:
+                self._expire()
+                return
+            if self._stop.wait(min(self.interval, remaining)):
+                return
+            if _clock() >= self.deadline:
+                self._expire()
+                return
+            self._beat()
+            if self._abandoned.is_set():
+                return
+
+    def _beat(self) -> None:
+        try:
+            with _make_session(self.session_factory) as session:
+                alive = AuditRunRepository(session).touch_heartbeat(
+                    self.run_id, at=datetime.now(UTC)
+                )
+                session.commit()
+        except Exception:  # a missed heartbeat is not fatal; the next one may land
+            logger.warning("Audit run %s: heartbeat could not be written.", self.run_id)
+            return
+        if not alive:
+            self._abandoned.set()
+
+    def _expire(self) -> None:
+        self._timed_out.set()
+        if _fail_run(self.session_factory, self.run_id, TIMEOUT_MESSAGE):
+            logger.warning("Audit run %s: stopped after its time limit.", self.run_id)
+
+
+def _progress(
+    session_factory: SessionFactory | None, guard: _RunGuard, run_id: UUID, progress: int
+) -> None:
+    """Checkpoint, then record progress (which also counts as a heartbeat)."""
+    guard.check()
+    with _make_session(session_factory) as session:
+        alive = AuditRunRepository(session).record_progress(
+            run_id, progress=progress, at=datetime.now(UTC)
+        )
+        session.commit()
+    if not alive:
+        raise RunAbandonedError
 
 
 def _is_loopback_or_private_host(hostname: str) -> bool:
@@ -155,30 +286,31 @@ def _verify_live_domain(
 def _live_stage(
     run: AuditRun,
     settings: Settings,
-    session_factory: SessionFactory | None,
     journey_email: str | None,
     journey_password: str | None,
     verified: bool,
-) -> list[Finding]:
-    """Live checks, or an empty list when they cannot run.
+) -> tuple[list[Finding], LiveSkippedReason | None]:
+    """Live findings and the skip reason (None when the checks ran).
 
     Live checks run only on a verified domain. An unverified domain is
-    skipped, never probed.
+    skipped, never probed. An unreachable or blocked site, or a crash in
+    the checks, is "live_checks_failed": the site was not checked.
     """
     if run.live_url is None:
-        return []
+        return [], LiveSkippedReason.NO_LIVE_URL
     if not verified:
         logger.info("Run %s: live checks skipped (%s).", run.id, SKIPPED_NOT_VERIFIED)
-        return []
+        return [], LiveSkippedReason.DOMAIN_NOT_VERIFIED
     live_url = str(run.live_url)
     try:
         result = run_live_checks_detailed(live_url, settings, True, journey_email, journey_password)
     except Exception:  # a failed live stage never fails the audit
         logger.exception("Run %s: live checks could not finish.", run.id)
-        return []
+        return [], LiveSkippedReason.LIVE_CHECKS_FAILED
     if result.status == "skipped":
         logger.info("Run %s: live checks skipped (%s).", run.id, result.skipped_reason)
-    return result.findings
+        return result.findings, LiveSkippedReason.LIVE_CHECKS_FAILED
+    return result.findings, None
 
 
 def _update_domain_verified(session_factory: SessionFactory | None, run_id: UUID) -> None:
@@ -191,24 +323,28 @@ def _journey_stage(
     run: AuditRun,
     settings: Settings,
     session_factory: SessionFactory | None,
+    guard: _RunGuard,
     journey_email: str | None,
     journey_password: str | None,
     verified: bool,
-) -> list[Finding]:
-    """Journey run, or an empty list when it cannot run.
+) -> tuple[list[Finding], JourneySkippedReason | None]:
+    """Journey findings and the skip reason (None when the journey ran).
 
-    The journey needs a live URL, credentials, and a verified domain:
+    The journey needs a live URL, a verified domain and a test login:
     the server never signs up, logs in, or clicks Pay on a site the
     submitter has not proven they own. Its steps are stored on the run,
     and finding screenshot names are prefixed with the run's artifact URL.
     """
-    if run.live_url is None or not journey_email or not journey_password:
-        logger.info("Run %s: journey skipped (no live URL or no credentials).", run.id)
-        return []
+    if run.live_url is None:
+        logger.info("Run %s: journey skipped (no live URL).", run.id)
+        return [], JourneySkippedReason.NO_LIVE_URL
     if not verified:
         logger.info("Run %s: journey skipped (%s).", run.id, SKIPPED_NOT_VERIFIED)
-        return []
-    artifact_dir = settings.artifact_dir / str(run.id)
+        return [], JourneySkippedReason.DOMAIN_NOT_VERIFIED
+    if not journey_email or not journey_password:
+        logger.info("Run %s: journey skipped (no test login).", run.id)
+        return [], JourneySkippedReason.NO_TEST_LOGIN
+    artifact_dir = run_artifact_dir(settings, run.id)
     try:
         result = run_journey(
             str(run.live_url),
@@ -218,10 +354,11 @@ def _journey_stage(
         )
     except JourneyTargetBlockedError:
         logger.info("Run %s: journey skipped (target blocked).", run.id)
-        return []
+        return [], JourneySkippedReason.JOURNEY_FAILED
     except Exception:  # a failed journey never fails the audit
         logger.exception("Run %s: journey could not finish.", run.id)
-        return []
+        return [], JourneySkippedReason.JOURNEY_FAILED
+    guard.check()
     steps = [step.model_dump(mode="json") for step in result.steps]
     with _make_session(session_factory) as session:
         AuditRunRepository(session).update_journey_steps(run.id, steps)
@@ -235,7 +372,12 @@ def _journey_stage(
             continue
         evidence = finding.evidence.model_copy(update={"screenshot_url": prefix + screenshot})
         findings.append(finding.model_copy(update={"evidence": evidence}))
-    return findings
+    if result.skipped_reason is not None:
+        # The journey did not apply (e.g. the app has no shop /signup page):
+        # its steps are kept for the report, but it did not run.
+        logger.info("Run %s: journey skipped (not a shop app).", run.id)
+        return findings, JourneySkippedReason.NO_SHOP_SIGNUP
+    return findings, None
 
 
 def _ai_review_stage(
@@ -272,12 +414,34 @@ def _finish_run(
     session_factory: SessionFactory | None,
     run: AuditRun,
     findings: list[Finding],
+    coverage: Coverage,
 ) -> None:
-    """Persist findings, mark resolved rerun findings fixed, finish the run."""
+    """Finish the run, persist findings, mark resolved rerun findings fixed.
+
+    One transaction that starts with a guarded update: a run that was
+    failed meanwhile (timeout, stale check) keeps its failure, and the late
+    findings are dropped (raises RunAbandonedError).
+    """
     risk = compute_risk(findings)
-    verdict = verdict_for(risk)
+    verdict = verdict_for_run(
+        risk, live_requested=run.live_url is not None, live_checked=coverage.live_checked
+    )
     with _make_session(session_factory) as session:
         runs = AuditRunRepository(session)
+        finished = runs.complete_run(
+            run.id,
+            verdict=verdict,
+            risk_score=risk,
+            finished_at=datetime.now(UTC),
+            code_checked=coverage.code_checked,
+            live_checked=coverage.live_checked,
+            live_skipped_reason=coverage.live_skipped_reason,
+            journey_ran=coverage.journey_ran,
+            journey_skipped_reason=coverage.journey_skipped_reason,
+        )
+        if not finished:
+            session.rollback()
+            raise RunAbandonedError
         findings_repo = FindingRepository(session)
         findings_repo.create_many(run.id, findings)
         if run.previous_run_id is not None:
@@ -292,13 +456,6 @@ def _finish_run(
                     and old_finding.status != FindingStatus.FIXED
                 ):
                     findings_repo.update_status(old_finding.id, status=FindingStatus.FIXED)
-        runs.update_status(
-            run.id,
-            status=AuditRunStatus.SUCCEEDED,
-            progress=100,
-            finished_at=datetime.now(UTC),
-        )
-        runs.update_result(run.id, verdict=verdict, risk_score=risk)
         session.commit()
 
 
@@ -307,38 +464,50 @@ def _run_pipeline(
     settings: Settings,
     review_fn: ReviewFn | None,
     session_factory: SessionFactory | None,
+    guard: _RunGuard,
     upload_path: Path | None,
     journey_email: str | None,
     journey_password: str | None,
     domain_token: str | None,
 ) -> None:
     run_id = run.id
-    _update_status(
-        session_factory,
-        run_id,
-        status=AuditRunStatus.RUNNING,
-        progress=5,
-        started_at=datetime.now(UTC),
-    )
-    with tempfile.TemporaryDirectory(prefix="launchaudit-run-") as tmp:
-        tree = _fetch_code(run, upload_path, Path(tmp))
-        _update_status(session_factory, run_id, progress=15)
-        code_findings = run_code_scan(tree).findings
-        _update_status(session_factory, run_id, progress=40)
+    coverage = Coverage()
+    with code_workspace() as workspace:
+        tree = _fetch_code(run, upload_path, workspace)
+        _progress(session_factory, guard, run_id, 15)
+        code_findings = run_code_scan(
+            tree, exclude_patterns=settings.scan_exclude_patterns
+        ).findings
+        coverage.code_checked = True
+        _progress(session_factory, guard, run_id, 40)
         verified = _verify_live_domain(run, settings, session_factory, domain_token)
-        live_findings = _live_stage(
-            run, settings, session_factory, journey_email, journey_password, verified
+        guard.check()
+        live_findings, coverage.live_skipped_reason = _live_stage(
+            run, settings, journey_email, journey_password, verified
         )
-        _update_status(session_factory, run_id, progress=60)
-        journey_findings = _journey_stage(
-            run, settings, session_factory, journey_email, journey_password, verified
+        coverage.live_checked = coverage.live_skipped_reason is None
+        _progress(session_factory, guard, run_id, 60)
+        journey_findings, coverage.journey_skipped_reason = _journey_stage(
+            run, settings, session_factory, guard, journey_email, journey_password, verified
         )
-        _update_status(session_factory, run_id, progress=80)
+        coverage.journey_ran = coverage.journey_skipped_reason is None
+        _progress(session_factory, guard, run_id, 80)
         findings = dedupe_findings(code_findings + live_findings + journey_findings)
-        _update_status(session_factory, run_id, progress=85)
+        _progress(session_factory, guard, run_id, 85)
         findings = _ai_review_stage(findings, settings, review_fn)
-        _update_status(session_factory, run_id, progress=90)
-    _finish_run(session_factory, run, findings)
+        _progress(session_factory, guard, run_id, 90)
+    guard.check()
+    _finish_run(session_factory, run, findings, coverage)
+
+
+def _start_run(session_factory: SessionFactory | None, run_id: UUID) -> bool:
+    """Move the run from queued to running. False when it is not queued."""
+    with _make_session(session_factory) as session:
+        started = AuditRunRepository(session).start_run(
+            run_id, started_at=datetime.now(UTC), progress=5
+        )
+        session.commit()
+    return started
 
 
 def execute_run(
@@ -359,6 +528,7 @@ def execute_run(
     re-fetch from the run's repo_url. Journey credentials and the domain
     token are in-memory only and are never persisted. When `review_fn` is
     None, the AI review module is imported lazily and skipped if absent.
+    Only a queued run is started; a run in any other state is left alone.
     """
     try:
         run = _load_run(session_factory, run_id)
@@ -369,19 +539,42 @@ def execute_run(
         logger.warning("Audit run %s not found; skipping.", run_id)
         return
     try:
+        started = _start_run(session_factory, run_id)
+    except Exception:  # could not even mark it running
+        logger.exception("Audit run %s: could not start.", run_id)
+        _fail_run(session_factory, run_id, GENERIC_FAILURE_MESSAGE)
+        return
+    if not started:
+        logger.info("Audit run %s is no longer queued; skipping.", run_id)
+        return
+    guard = _RunGuard(run_id, settings, session_factory)
+    guard.start()
+    try:
         _run_pipeline(
             run,
             settings,
             review_fn,
             session_factory,
+            guard,
             upload_path,
             journey_email,
             journey_password,
             domain_token,
         )
+    except RunAbandonedError:
+        logger.info("Audit run %s was stopped elsewhere; late results dropped.", run_id)
+    except RunTimedOutError:
+        logger.warning("Audit run %s: stopped after its time limit.", run_id)
+        _fail_run(session_factory, run_id, TIMEOUT_MESSAGE)
     except CodeInputError as exc:
         logger.info("Audit run %s failed: %s", run_id, exc)
         _fail_run(session_factory, run_id, str(exc))
+    except ScanLimitError:
+        logger.info("Audit run %s failed: the code is over the scan limits.", run_id)
+        _fail_run(session_factory, run_id, TOO_LARGE_MESSAGE)
     except Exception:  # any pipeline failure fails the run safely
         logger.exception("Audit run %s failed.", run_id)
-        _fail_run(session_factory, run_id, GENERIC_FAILURE_MESSAGE)
+        message = TIMEOUT_MESSAGE if guard.expired() else GENERIC_FAILURE_MESSAGE
+        _fail_run(session_factory, run_id, message)
+    finally:
+        guard.stop()
