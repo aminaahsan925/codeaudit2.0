@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AliasChoices,
     BeforeValidator,
     Field,
     SecretStr,
@@ -89,7 +90,12 @@ class Settings(BaseSettings):
     api_auth_token: SecretStr | None = None
     log_level: LogLevel = "INFO"
     app_version: str = "0.1.0"
-    artifact_dir: Path = BACKEND_DIR / "artifacts"
+    # Persistent storage for uploads and screenshots. Mount a volume here in
+    # production (see docs/deployment-azure.md). ARTIFACT_DIR is the old name.
+    artifact_dir: Path = Field(
+        default=BACKEND_DIR / "artifacts",
+        validation_alias=AliasChoices("ARTIFACTS_DIR", "ARTIFACT_DIR", "artifact_dir"),
+    )
     allow_loopback_live_checks: bool = False
     gemini_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
@@ -104,6 +110,40 @@ class Settings(BaseSettings):
     session_secret: SecretStr | None = None
     # Public origin of the frontend; the Google callback redirects here.
     frontend_url: str = "http://localhost:3000"
+    # Demo sign-in: always available outside production; in production only
+    # when explicitly enabled. Each demo sign-in gets its own fresh user.
+    demo_login_enabled: bool = False
+    # Run reliability: a run that has not reported progress for
+    # run_stale_after_seconds, or has run longer than run_timeout_seconds, is
+    # failed with a reason.
+    run_timeout_seconds: int = Field(default=900, gt=0)
+    run_heartbeat_seconds: int = Field(default=15, gt=0)
+    run_stale_after_seconds: int = Field(default=180, gt=0)
+    # Reverse proxies in front of the API (Vercel rewrite, Azure ingress).
+    # The client IP is read from X-Forwarded-For this many hops from the right.
+    trusted_proxy_hops: int = Field(default=1, ge=0, le=5)
+    # Glob-style path patterns the scanner skips by default (tests, fixtures,
+    # examples, vendored and built code). See docs/decisions.md.
+    scan_exclude_patterns: CommaSeparatedList = Field(
+        default_factory=lambda: [
+            "tests/**",
+            "test/**",
+            "**/tests/**",
+            "**/test/**",
+            "**/__tests__/**",
+            "**/*.test.*",
+            "**/*.spec.*",
+            "**/fixtures/**",
+            "**/demo-app/**",
+            "demo-app/**",
+            "**/examples/**",
+            "examples/**",
+            "**/node_modules/**",
+            "**/vendor/**",
+            "**/dist/**",
+            "**/build/**",
+        ]
+    )
 
     @field_validator("database_url")
     @classmethod
