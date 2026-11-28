@@ -23,8 +23,17 @@ case "${DATABASE_URL:-}" in
     ;;
 esac
 
+echo "Checking configuration..."
+# Fails fast with the names of missing or invalid settings (never values).
+python -m app.core.config
+
 echo "Running database migrations..."
 alembic upgrade head
 
 echo "Starting LaunchAudit API..."
-exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port "${PORT:-8000}" --no-server-header
+# --no-proxy-headers (uvicorn enables them by default for trusted IPs):
+# with a wildcard --forwarded-allow-ips uvicorn would trust the leftmost,
+# client-controlled X-Forwarded-For entry. request.client.host stays the
+# raw peer; app/core/ratelimit.py reads the client IP from X-Forwarded-For
+# using TRUSTED_PROXY_HOPS.
+exec uvicorn app.main:create_app --factory --host 0.0.0.0 --port "${PORT:-8000}" --no-server-header --no-proxy-headers

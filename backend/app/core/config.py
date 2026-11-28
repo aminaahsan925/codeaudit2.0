@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NoReturn
+from urllib.parse import urlsplit
 
 from pydantic import (
     AliasChoices,
@@ -38,16 +41,10 @@ DATABASE_URL_SCHEME = "postgresql+psycopg://"
 SQLITE_DATABASE_URL_SCHEME = "sqlite://"
 MIN_API_AUTH_TOKEN_LENGTH = 32
 MIN_SESSION_SECRET_LENGTH = 32
+GOOGLE_CALLBACK_PATH = "/api/auth/google/callback"
 
 Environment = Literal["development", "test", "production"]
 LogLevel = Literal["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"]
-
-
-class SettingsError(RuntimeError):
-    """Raised when the configuration is missing or invalid.
-
-    The message names the offending variables but never includes their values.
-    """
 
 
 def _split_comma_separated(value: Any) -> Any:
@@ -243,10 +240,13 @@ class Settings(BaseSettings):
 
     @property
     def google_configured(self) -> bool:
-        """True when all three Google OAuth values are set."""
-        return bool(
-            self.google_client_id and self.google_client_secret and self.google_redirect_uri
-        )
+        """True when the Google OAuth client ID and secret are both set.
+
+        GOOGLE_REDIRECT_URI is optional: when unset the auth service derives it
+        as FRONTEND_URL + /api/auth/google/callback. Sign-in additionally needs
+        SESSION_SECRET (`sessions_available`).
+        """
+        return bool(self.google_client_id and self.google_client_secret)
 
     @property
     def sessions_available(self) -> bool:
@@ -279,64 +279,382 @@ def settings_from_values(**values: Any) -> Settings:
     return _ExplicitSettings(**values)
 
 
-def _describe_errors(exc: ValidationError) -> str:
-    problems: list[str] = []
+# ------------------------------------------------------------ startup validation
+#
+# Production rules (ENVIRONMENT=production). Every violation is collected and
+# reported together, by variable name only, so a deploy is fixed in one pass:
+#
+#   DATABASE_URL          required, must start with postgresql+psycopg://
+#   SESSION_SECRET        required, at least 32 characters
+#   FRONTEND_URL          required, an https origin with no path
+#   CORS_ORIGINS          required, https origins only (no path, no trailing
+#                         slash, no "*"), and must include FRONTEND_URL, since
+#                         the frontend calls the API with credentials
+#   API_AUTH_TOKEN        must be unset
+#   GOOGLE_CLIENT_ID and  all-or-nothing: if either one (or GOOGLE_REDIRECT_URI)
+#   GOOGLE_CLIENT_SECRET  is set, both must be set
+#   GOOGLE_REDIRECT_URI   optional; when set, an https URL. When unset it is
+#                         FRONTEND_URL + /api/auth/google/callback
+#   DEMO_LOGIN_ENABLED    optional
+#
+# A variable set to only whitespace counts as unset.
+
+Problems = dict[str, list[str]]
+
+_HTTPS_ORIGIN_HINT = "must be an https:// origin with no path, e.g. https://app.example.com"
+_GOOGLE_PAIR_HINT = (
+    "Google sign-in needs both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET; "
+    "set both or leave all GOOGLE_* unset"
+)
+_REPORT_ORDER: tuple[str, ...] = (
+    "ENVIRONMENT",
+    "DATABASE_URL",
+    "SESSION_SECRET",
+    "FRONTEND_URL",
+    "CORS_ORIGINS",
+    "API_AUTH_TOKEN",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "GOOGLE_REDIRECT_URI",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProductionInputs:
+    """Plain values the production rules look at. None means "not set"."""
+
+    database_url: str | None
+    session_secret: str | None
+    frontend_url: str | None
+    cors_origins: list[str] | None
+    cors_unparseable: bool
+    api_auth_token: str | None
+    google_client_id: str | None
+    google_client_secret: str | None
+    google_redirect_uri: str | None
+
+
+def _add(problems: Problems, name: str, reason: str) -> None:
+    reasons = problems.setdefault(name, [])
+    if reason not in reasons:
+        reasons.append(reason)
+
+
+def _is_https_origin(value: str) -> bool:
+    """True for `https://host[:port]` with no path, query, fragment or userinfo."""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and not parts.path
+        and not parts.query
+        and not parts.fragment
+    )
+
+
+def _is_https_url(value: str) -> bool:
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    return parts.scheme == "https" and bool(parts.hostname) and not parts.fragment
+
+
+def _check_cors(problems: Problems, inputs: _ProductionInputs, *, frontend_ok: bool) -> None:
+    if inputs.cors_unparseable:
+        _add(problems, "CORS_ORIGINS", "must be a comma-separated list or a JSON array")
+        return
+    if not inputs.cors_origins:
+        _add(
+            problems,
+            "CORS_ORIGINS",
+            "missing; list the https:// frontend origin(s), including FRONTEND_URL",
+        )
+        return
+    origins = inputs.cors_origins
+    if "*" in origins:
+        _add(problems, "CORS_ORIGINS", "must not contain '*'")
+    if any(origin != "*" and not _is_https_origin(origin) for origin in origins):
+        _add(
+            problems,
+            "CORS_ORIGINS",
+            "must list https:// origins only, with no path or trailing slash",
+        )
+    listed = {origin.lower() for origin in origins}
+    if (
+        frontend_ok
+        and inputs.frontend_url is not None
+        and inputs.frontend_url.lower() not in listed
+    ):
+        _add(problems, "CORS_ORIGINS", "must include FRONTEND_URL")
+
+
+def _check_google(problems: Problems, inputs: _ProductionInputs) -> None:
+    wants_google = bool(
+        inputs.google_client_id or inputs.google_client_secret or inputs.google_redirect_uri
+    )
+    if wants_google and not inputs.google_client_id:
+        _add(problems, "GOOGLE_CLIENT_ID", f"missing; {_GOOGLE_PAIR_HINT}")
+    if wants_google and not inputs.google_client_secret:
+        _add(problems, "GOOGLE_CLIENT_SECRET", f"missing; {_GOOGLE_PAIR_HINT}")
+    if inputs.google_redirect_uri and not _is_https_url(inputs.google_redirect_uri):
+        _add(
+            problems,
+            "GOOGLE_REDIRECT_URI",
+            f"must be an https:// URL, or unset to use FRONTEND_URL + {GOOGLE_CALLBACK_PATH}",
+        )
+
+
+def _production_problems(inputs: _ProductionInputs, *, check_api_token: bool = True) -> Problems:
+    """Every production rule violation, keyed by variable name. Never includes values."""
+    problems: Problems = {}
+
+    if not inputs.database_url:
+        _add(problems, "DATABASE_URL", f"missing; must start with {DATABASE_URL_SCHEME}")
+    elif not inputs.database_url.startswith(DATABASE_URL_SCHEME):
+        _add(problems, "DATABASE_URL", f"must start with {DATABASE_URL_SCHEME}")
+
+    if not inputs.session_secret:
+        _add(
+            problems, "SESSION_SECRET", f"missing; at least {MIN_SESSION_SECRET_LENGTH} characters"
+        )
+    elif len(inputs.session_secret) < MIN_SESSION_SECRET_LENGTH:
+        _add(
+            problems,
+            "SESSION_SECRET",
+            f"too short; at least {MIN_SESSION_SECRET_LENGTH} characters",
+        )
+
+    frontend_ok = False
+    if not inputs.frontend_url:
+        _add(problems, "FRONTEND_URL", f"missing; {_HTTPS_ORIGIN_HINT}")
+    elif not _is_https_origin(inputs.frontend_url):
+        _add(problems, "FRONTEND_URL", _HTTPS_ORIGIN_HINT)
+    else:
+        frontend_ok = True
+
+    _check_cors(problems, inputs, frontend_ok=frontend_ok)
+
+    if check_api_token and inputs.api_auth_token:
+        _add(
+            problems,
+            "API_AUTH_TOKEN",
+            "must be unset in production; the shared-token stub is for development and test",
+        )
+
+    _check_google(problems, inputs)
+    return problems
+
+
+def _secret(value: SecretStr | None) -> str | None:
+    return value.get_secret_value() if value is not None else None
+
+
+def _inputs_from_settings(settings: Settings) -> _ProductionInputs:
+    fields_set = settings.model_fields_set
+    return _ProductionInputs(
+        database_url=settings.database_url.get_secret_value(),
+        session_secret=_secret(settings.session_secret),
+        frontend_url=settings.frontend_url if "frontend_url" in fields_set else None,
+        cors_origins=list(settings.cors_origins) if "cors_origins" in fields_set else None,
+        cors_unparseable=False,
+        api_auth_token=_secret(settings.api_auth_token),
+        google_client_id=settings.google_client_id,
+        google_client_secret=_secret(settings.google_client_secret),
+        google_redirect_uri=settings.google_redirect_uri,
+    )
+
+
+class _RawEnvironment(BaseSettings):
+    """The production-relevant variables as raw strings, without validation.
+
+    Lets startup report every production problem at once, even when another
+    field fails validation and no `Settings` can be built.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    environment: str | None = None
+    database_url: str | None = None
+    session_secret: str | None = None
+    frontend_url: str | None = None
+    cors_origins: Annotated[str | None, NoDecode] = None
+    api_auth_token: str | None = None
+    google_client_id: str | None = None
+    google_client_secret: str | None = None
+    google_redirect_uri: str | None = None
+
+
+def _read_raw_environment() -> _RawEnvironment | None:
+    env_file = Settings.model_config.get("env_file")
+    try:
+        return _RawEnvironment(_env_file=env_file)  # type: ignore[call-arg]
+    except (ValidationError, OSError, UnicodeDecodeError):
+        return None
+
+
+def _blank_to_none(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return value.strip() or None
+
+
+def _inputs_from_raw(raw: _RawEnvironment) -> _ProductionInputs:
+    cors_origins: list[str] | None = None
+    cors_unparseable = False
+    cors_raw = _blank_to_none(raw.cors_origins)
+    if cors_raw is not None:
+        try:
+            cors_origins = _split_comma_separated(cors_raw)
+        except ValueError:
+            cors_unparseable = True
+    frontend_url = _blank_to_none(raw.frontend_url)
+    return _ProductionInputs(
+        database_url=_blank_to_none(raw.database_url),
+        session_secret=_blank_to_none(raw.session_secret),
+        frontend_url=frontend_url.rstrip("/") if frontend_url else None,
+        cors_origins=cors_origins,
+        cors_unparseable=cors_unparseable,
+        api_auth_token=_blank_to_none(raw.api_auth_token),
+        google_client_id=_blank_to_none(raw.google_client_id),
+        google_client_secret=_blank_to_none(raw.google_client_secret),
+        google_redirect_uri=_blank_to_none(raw.google_redirect_uri),
+    )
+
+
+def _error_reason(error: Any) -> str:
+    return str(error.get("msg", "is invalid")).removeprefix("Value error, ")
+
+
+def _field_problems(exc: ValidationError, *, include_model_errors: bool) -> Problems:
+    """Per-variable problems from a settings `ValidationError`, without input values."""
+    problems: Problems = {}
     for error in exc.errors(include_url=False, include_input=False, include_context=False):
         location = error.get("loc") or ()
-        name = str(location[0]).upper() if location else ""
-        if error.get("type") == "missing":
-            detail = "is required but not set"
+        if not location:
+            if include_model_errors:
+                _add(problems, "", _error_reason(error))
+            continue
+        name = str(location[0]).upper()
+        if error.get("type") != "missing":
+            _add(problems, name, _error_reason(error))
+        elif name == "ENVIRONMENT":
+            _add(problems, name, "missing; one of development, test, production")
         else:
-            detail = str(error.get("msg", "is invalid")).removeprefix("Value error, ")
-        problems.append(f"{name} {detail}" if name else detail)
-    return "; ".join(dict.fromkeys(problems))
+            _add(problems, name, "missing")
+    return problems
+
+
+def format_config_problems(problems: Problems, *, production: bool) -> str:
+    """One readable block naming every bad variable. Contains no values."""
+    where = " in production" if production else ""
+    lines = [f"LaunchAudit cannot start{where}. Fix these environment variables:"]
+
+    def order(name: str) -> tuple[int, str]:
+        rank = _REPORT_ORDER.index(name) if name in _REPORT_ORDER else len(_REPORT_ORDER)
+        return (rank, name)
+
+    for name in sorted(problems, key=order):
+        detail = "; ".join(problems[name])
+        lines.append(f"  - {name} ({detail})" if name else f"  - {detail}")
+    lines.append("Values are never shown.")
+    return "\n".join(lines)
+
+
+class SettingsError(RuntimeError):
+    """Raised when the configuration is missing or invalid.
+
+    The message names the offending variables but never includes their values.
+    `problems` maps each variable name to its reasons.
+    """
+
+    def __init__(self, message: str, *, problems: Problems | None = None) -> None:
+        super().__init__(message)
+        self.problems: Problems = problems or {}
+
+
+def _raise_problems(problems: Problems, *, production: bool) -> NoReturn:
+    raise SettingsError(format_config_problems(problems, production=production), problems=problems)
 
 
 def validate_startup_config(settings: Settings) -> None:
-    """Fail startup on configuration that would silently break sign-in.
+    """Refuse to start on configuration that would break production.
 
-    Called by the app factory once settings are loaded. The per-field rules
-    in `Settings` cannot express these: sign-in depends on values matching
-    the real deployment (HTTPS origins, the redirect URI Google sends the
-    browser back to) and on SESSION_SECRET existing at all. Without a
-    session secret sign-in used to disappear silently; now production
-    refuses to start, and other environments log a loud warning so the
-    missing feature is never a surprise. Messages name the variables but
-    never their values.
+    Called by the app factory. In production every rule in the table above is
+    checked and all violations are raised together as one `SettingsError`.
+    API_AUTH_TOKEN is the exception: `Settings` already rejects it when built
+    in production (and `get_settings` reports it), and the auth dependency
+    ignores it there. Outside production a missing SESSION_SECRET only logs a
+    loud warning, so sign-in being unavailable is never a surprise.
     """
-    problems: list[str] = []
-    if settings.session_secret is None:
-        if settings.is_production:
-            problems.append(
-                "SESSION_SECRET must be set in production: without it sign-in is disabled"
-            )
-        else:
-            logger.warning(
-                "SESSION_SECRET is not set: sign-in is DISABLED in this environment. "
-                "Set SESSION_SECRET (at least %d characters) to enable Google and "
-                "demo sign-in.",
-                MIN_SESSION_SECRET_LENGTH,
-            )
     if settings.is_production:
-        if not settings.frontend_url.startswith("https://"):
-            problems.append("FRONTEND_URL must be an https URL in production")
-        if any(not origin.startswith("https://") for origin in settings.cors_origins):
-            problems.append("CORS_ORIGINS must list https origins only in production")
-        if settings.google_configured and not (settings.google_redirect_uri or "").startswith(
-            "https://"
-        ):
-            problems.append("GOOGLE_REDIRECT_URI must be an https URL in production")
-    if problems:
-        for problem in problems:
-            logger.error("Invalid configuration: %s", problem)
-        raise SettingsError("Invalid configuration: " + "; ".join(problems))
+        problems = _production_problems(_inputs_from_settings(settings), check_api_token=False)
+        if problems:
+            _raise_problems(problems, production=True)
+        return
+    if settings.session_secret is None:
+        logger.warning(
+            "SESSION_SECRET is not set: sign-in is DISABLED in this environment. "
+            "Set SESSION_SECRET (at least %d characters) to enable Google and "
+            "demo sign-in.",
+            MIN_SESSION_SECRET_LENGTH,
+        )
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Load settings once, failing fast with a readable, value-free message."""
+    """Load settings once, failing fast with one readable, value-free message.
+
+    In production the full rule set is also checked against the raw
+    environment, so every missing or invalid variable is listed at once, even
+    when another field cannot be parsed at all.
+    """
+    raw = _read_raw_environment()
+    production = raw is not None and (raw.environment or "").strip().lower() == "production"
+    settings: Settings | None = None
+    problems: Problems = {}
     try:
-        return Settings()  # type: ignore[call-arg]  # values come from the environment
+        settings = Settings()  # type: ignore[call-arg]  # values come from the environment
     except ValidationError as exc:
-        message = f"Invalid configuration: {_describe_errors(exc)}"
-        raise SettingsError(message) from None
+        # In production the model-level rules are re-checked below, by name.
+        problems = _field_problems(exc, include_model_errors=not production)
+    if production and raw is not None:
+        # Production reasons replace generic field errors for the same variable.
+        problems.update(_production_problems(_inputs_from_raw(raw)))
+    if settings is None or problems:
+        _raise_problems(problems or {"": ["the configuration is invalid"]}, production=production)
+    return settings
+
+
+def exit_with_config_error(exc: SettingsError) -> NoReturn:
+    """Print the configuration error as one block on stderr and exit with status 1.
+
+    Used on the server start path so operators see the list, not a traceback.
+    """
+    sys.stderr.write(f"\n{exc}\n\n")
+    sys.stderr.flush()
+    raise SystemExit(1)
+
+
+def main() -> None:
+    """`python -m app.core.config`: check the configuration without starting the API."""
+    try:
+        settings = get_settings()
+        validate_startup_config(settings)
+    except SettingsError as exc:
+        exit_with_config_error(exc)
+    sys.stdout.write(f"LaunchAudit configuration OK (ENVIRONMENT={settings.environment})\n")
+
+
+if __name__ == "__main__":
+    main()

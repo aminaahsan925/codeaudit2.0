@@ -14,6 +14,8 @@ class ErrorCode(StrEnum):
     PAYLOAD_TOO_LARGE = "payload_too_large"
     VALIDATION_ERROR = "validation_error"
     RATE_LIMITED = "rate_limited"
+    CSRF_FAILED = "csrf_failed"
+    ARTIFACT_MISSING = "artifact_missing"
     INTERNAL_ERROR = "internal_error"
 
 
