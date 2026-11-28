@@ -17,7 +17,6 @@ export interface CreateRunInput {
   zipFile?: File | null;
   journeyEmail?: string;
   journeyPassword?: string;
-  domainToken?: string;
 }
 
 function appendIfPresent(form: FormData, key: string, value: string | undefined) {
@@ -29,6 +28,8 @@ function appendIfPresent(form: FormData, key: string, value: string | undefined)
  * POST /api/runs: start an audit run. Guests (no token) are accepted; the
  * run is owned by its link. Sends multipart/form-data: openapi-fetch passes
  * a FormData body through untouched and the browser sets the boundary.
+ * No domain token is sent: the backend looks up the token it issued for the
+ * live URL's host (see requestDomainVerification) and checks the file itself.
  */
 export async function createRun(
   input: CreateRunInput,
@@ -40,7 +41,6 @@ export async function createRun(
   appendIfPresent(form, "live_url", input.liveUrl);
   appendIfPresent(form, "journey_email", input.journeyEmail);
   appendIfPresent(form, "journey_password", input.journeyPassword);
-  appendIfPresent(form, "domain_token", input.domainToken);
   if (input.zipFile) form.append("zip_file", input.zipFile);
 
   return apiRequest(
@@ -72,9 +72,10 @@ export async function getRun(
 
 /**
  * POST /api/runs/{run_id}/rerun: re-run an audit after fixes. Guest runs
- * rerun without a token. Journey credentials and the domain token are never
- * persisted, so pass fresh ones in `payload` when the rerun should repeat
- * the journey or the live checks.
+ * rerun without a token. Journey credentials are never persisted, so pass
+ * fresh ones in `payload` when the rerun should repeat the journey. Domain
+ * verification needs nothing here: the backend checks the verification file
+ * for the live URL again on every run.
  */
 export async function rerunRun(
   runId: string,

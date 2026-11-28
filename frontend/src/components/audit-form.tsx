@@ -41,7 +41,6 @@ const FIELD_INPUT_ID: Record<FieldName, string> = {
   repoUrl: "repo-url",
   zipFile: "zip-file",
   liveUrl: "live-url",
-  domainToken: "domain-token",
   journeyEmail: "journey-email",
   journeyPassword: "journey-password",
 };
@@ -245,7 +244,6 @@ export function AuditForm() {
       zipFile: values.zipFile,
       journeyEmail: values.journeyEmail || undefined,
       journeyPassword: values.journeyPassword || undefined,
-      domainToken: values.domainToken || undefined,
     };
     // Await the mutation instead of relying on a per-call onSuccess:
     // TanStack Query drops per-call callbacks when the observer loses its

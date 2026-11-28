@@ -56,11 +56,13 @@ export function CopySnippet({
       <p id={`${id}-label`} className="text-[0.8125rem] font-medium text-foreground">
         {label}
       </p>
-      <div className="flex items-stretch gap-2">
+      {/* Narrow screens stack the button under the value, so the whole value
+          wraps into view instead of hiding behind a horizontal scroll. */}
+      <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-stretch">
         <code
           ref={codeRef}
           aria-labelledby={`${id}-label`}
-          className="flex min-h-9 min-w-0 flex-1 items-center overflow-x-auto rounded-[10px] border border-border bg-sunken px-3 py-1.5 font-mono text-xs whitespace-nowrap text-foreground"
+          className="flex min-h-9 w-full min-w-0 flex-1 items-center rounded-[10px] border border-border bg-sunken px-3 py-1.5 font-mono text-xs break-all text-foreground"
         >
           {value}
         </code>

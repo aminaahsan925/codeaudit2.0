@@ -1,11 +1,14 @@
 import { InfoTip } from "@/components/ui/info-tip";
+import { useDomainVerification } from "@/hooks/use-domain-verification";
+import { usableLiveUrl } from "@/lib/audit-form";
 import { TERMS } from "@/lib/glossary";
 
 import { describedBy, FieldError, FieldHint, FieldLabel, inputClasses } from "./field";
 import type { StepFieldProps } from "./steps";
 
 export function TestLoginStep({ values, errors, onChange, onBlur, disabled }: StepFieldProps) {
-  const needsLiveSite = values.liveUrl.trim() === "" || values.domainToken.trim() === "";
+  const ticket = useDomainVerification(usableLiveUrl(values.liveUrl));
+  const needsLiveSite = ticket.data?.verified !== true;
 
   return (
     <div className="flex flex-col gap-6">
@@ -59,8 +62,8 @@ export function TestLoginStep({ values, errors, onChange, onBlur, disabled }: St
 
       {needsLiveSite ? (
         <FieldHint id="journey-needs-live">
-          The test login only runs on a live site you have proved is yours. You can add one in
-          the Live site step.
+          The test login only runs on a live site you have proved is yours. You can set that up
+          in the Live site step.
         </FieldHint>
       ) : null}
     </div>

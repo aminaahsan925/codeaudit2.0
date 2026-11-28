@@ -13,6 +13,28 @@ export function isGitHubRepoUrl(value: string): boolean {
   return GITHUB_URL_RE.test(value.trim());
 }
 
+/** Longest live URL the API accepts. */
+export const MAX_LIVE_URL_LENGTH = 2083;
+
+/**
+ * The host a live URL is verified for (lowercase, no trailing dot), or null
+ * when the value is not a usable http(s) URL. Mirrors the backend's
+ * verification_host: the token belongs to the host, not the full URL.
+ */
+export function verificationHost(value: string): string | null {
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.length > MAX_LIVE_URL_LENGTH) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  return host === "" ? null : host;
+}
+
 /** The API rejects request bodies over 10 MiB; a zip must fit inside that. */
 export const MAX_ZIP_BYTES = 10 * 1024 * 1024;
 
@@ -28,7 +50,6 @@ export const auditFormSchema = z
     zipFile: z.instanceof(File).nullable(),
     journeyEmail: z.string().trim(),
     journeyPassword: z.string(),
-    domainToken: z.string().trim(),
   })
   .superRefine((value, ctx) => {
     const hasRepo = value.repoUrl.length > 0;
@@ -73,7 +94,7 @@ export const auditFormSchema = z
           path: ["liveUrl"],
           message: "Enter a valid http(s) URL for the live app.",
         });
-      } else if (value.liveUrl.length > 2083) {
+      } else if (value.liveUrl.length > MAX_LIVE_URL_LENGTH) {
         ctx.addIssue({
           code: "custom",
           path: ["liveUrl"],
@@ -95,13 +116,6 @@ export const auditFormSchema = z
         code: "custom",
         path: ["journeyEmail"],
         message: "Enter a valid email address.",
-      });
-    }
-    if (value.domainToken.length > 1024) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["domainToken"],
-        message: "The domain token must be 1024 characters or fewer.",
       });
     }
   });
@@ -129,5 +143,15 @@ export const EMPTY_AUDIT_FORM: AuditFormValues = {
   zipFile: null,
   journeyEmail: "",
   journeyPassword: "",
-  domainToken: "",
 };
+
+/**
+ * The trimmed live URL when it would pass the form's own check, else null.
+ * Only such a URL is sent to ask for a domain verification token.
+ */
+export function usableLiveUrl(value: string): string | null {
+  const trimmed = value.trim();
+  if (verificationHost(trimmed) === null) return null;
+  const errors = validateAuditForm({ ...EMPTY_AUDIT_FORM, liveUrl: trimmed });
+  return errors.liveUrl ? null : trimmed;
+}

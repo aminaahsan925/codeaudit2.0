@@ -39,13 +39,57 @@ function stepHeading(name: RegExp) {
   return screen.getByRole("heading", { level: 2, name });
 }
 
+// Multi-step form flows: allow for slow, busy CI machines.
+vi.setConfig({ testTimeout: 15_000 });
+
+/** Puts a whole value into a field in one go (a paste), like most people do with URLs. */
+async function fill(user: UserEvent, input: HTMLElement, value: string) {
+  await user.click(input);
+  await user.paste(value);
+}
+
+const REPO_URL = "https://github.com/example/pocket-notes";
+const LIVE_URL = "https://app.example.com";
+const FILE_URL = "https://app.example.com/.well-known/launchaudit-verification.txt";
+const TOKEN = "fake-domain-token-for-tests";
+const TICKET = {
+  host: "app.example.com",
+  token: TOKEN,
+  file_url: FILE_URL,
+  expires_at: "2026-12-06T10:00:00Z",
+  verified: false,
+};
+
+/** Answers the domain and runs endpoints like the backend does. */
+function stubApi({ checkVerified = false }: { checkVerified?: boolean } = {}) {
+  return stubFetch(async (req) => {
+    const path = new URL(req.url).pathname;
+    if (path === "/api/domains/verification") return json(TICKET);
+    if (path === "/api/domains/verification/check") {
+      return json({
+        host: TICKET.host,
+        file_url: FILE_URL,
+        verified: checkVerified,
+        verified_at: checkVerified ? "2026-11-29T10:00:00Z" : null,
+      });
+    }
+    if (path === "/api/runs") return json(makeRun({ status: "queued" }), 201);
+    return json({ error: { code: "not_found", message: "Not found." } }, 404);
+  });
+}
+
+/** Fills the Code step with a repo and opens the Live site step. */
+async function reachLiveSite(user: UserEvent) {
+  await user.type(screen.getByLabelText("Project name"), "pocket-notes");
+  await fill(user, screen.getByLabelText("GitHub repo URL"), REPO_URL);
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  await waitFor(() => expect(stepHeading(/Your live site/)).toBeVisible());
+}
+
 /** Fills the Code step with a repo and skips the optional steps. */
 async function reachReviewWithRepo(user: UserEvent) {
   await user.type(screen.getByLabelText("Project name"), "pocket-notes");
-  await user.type(
-    screen.getByLabelText("GitHub repo URL"),
-    "https://github.com/example/pocket-notes",
-  );
+  await fill(user, screen.getByLabelText("GitHub repo URL"), REPO_URL);
   await user.click(screen.getByRole("button", { name: "Next" }));
   await user.click(screen.getByRole("button", { name: "Skip this step" }));
   await user.click(screen.getByRole("button", { name: "Skip this step" }));
@@ -152,7 +196,9 @@ describe("AuditForm", () => {
 
     await waitFor(() => expect(stepHeading(/Your live site/)).toHaveFocus());
     expect(screen.getByLabelText("Live site URL")).toBeVisible();
-    expect(screen.getByLabelText("Domain verification token")).toBeVisible();
+    // The token comes from the server; there is nothing to type or invent.
+    expect(screen.queryByLabelText(/verification token/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Create one/ })).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "What is Domain verification?" }),
     ).toBeVisible();
@@ -164,28 +210,164 @@ describe("AuditForm", () => {
     expect(screen.getByLabelText("Project name")).toHaveValue("pocket-notes");
   });
 
-  it("shows the domain verification tag with the token and a copy button", async () => {
+  it("asks for a token only once a valid live URL is entered", async () => {
     const user = userEvent.setup();
+    const fetchMock = stubFetch(async () => json(makeRun(), 201));
     renderForm();
+    await reachLiveSite(user);
 
-    await user.type(screen.getByLabelText("Project name"), "pocket-notes");
-    await user.type(
-      screen.getByLabelText("GitHub repo URL"),
-      "https://github.com/example/pocket-notes",
+    expect(screen.getByText("Enter your live site address above to get your token.")).toBeVisible();
+    expect(screen.getByText(/the verdict cannot be Launch/)).toBeVisible();
+    await user.type(screen.getByLabelText("Live site URL"), "not a url");
+    await user.tab();
+
+    expect(screen.getByText("Enter a valid http(s) URL for the live app.")).toBeVisible();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("shows a loading state while the token is on its way", async () => {
+    const user = userEvent.setup();
+    stubFetch(() => new Promise<Response>(() => {}));
+    renderForm();
+    await reachLiveSite(user);
+
+    await fill(user, screen.getByLabelText("Live site URL"), LIVE_URL);
+    await user.tab();
+
+    expect(await screen.findByText("Getting your verification token…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check now" })).not.toBeInTheDocument();
+  });
+
+  it("shows the server-issued token and the exact file address, with copy buttons", async () => {
+    const user = userEvent.setup();
+    const fetchMock = stubApi();
+    renderForm();
+    await reachLiveSite(user);
+
+    await fill(user, screen.getByLabelText("Live site URL"), LIVE_URL);
+    await user.tab();
+
+    expect(await screen.findByText(TOKEN)).toBeVisible();
+    expect(screen.getByText(FILE_URL)).toBeVisible();
+    expect(screen.getByRole("button", { name: /Copy address/ })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Copy token/ })).toBeEnabled();
+    expect(screen.getByText(/Not checked yet/)).toBeVisible();
+    expect(screen.getByText(/stays the same until/)).toBeVisible();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const req = fetchMock.mock.calls[0]![0];
+    expect(new URL(req.url).pathname).toBe("/api/domains/verification");
+    expect(await req.json()).toEqual({ url: LIVE_URL });
+  });
+
+  it("does not ask again when only the path changes", async () => {
+    const user = userEvent.setup();
+    const fetchMock = stubApi();
+    renderForm();
+    await reachLiveSite(user);
+
+    const input = screen.getByLabelText("Live site URL");
+    await user.type(input, LIVE_URL);
+    await user.tab();
+    expect(await screen.findByText(TOKEN)).toBeVisible();
+    await user.type(input, "/dashboard");
+    await user.tab();
+
+    expect(screen.getByText(TOKEN)).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks the file now and shows verified, then carries it to Review", async () => {
+    const user = userEvent.setup();
+    const fetchMock = stubApi({ checkVerified: true });
+    renderForm();
+    await reachLiveSite(user);
+
+    await fill(user, screen.getByLabelText("Live site URL"), LIVE_URL);
+    await user.tab();
+    await user.click(await screen.findByRole("button", { name: "Check now" }));
+
+    expect(await screen.findByText("Verified.")).toBeVisible();
+    const check = fetchMock.mock.calls.find(
+      ([req]) => new URL(req.url).pathname === "/api/domains/verification/check",
     );
+    expect(await check![0].json()).toEqual({ url: LIVE_URL });
+
     await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Skip this step" }));
+    await waitFor(() => expect(stepHeading(/Review and run/)).toBeVisible());
+    expect(screen.getByText("Verified")).toBeVisible();
+  });
 
-    expect(screen.getByRole("button", { name: /Copy tag/ })).toBeDisabled();
-    await user.type(screen.getByLabelText("Live site URL"), "https://app.example.com");
-    await user.type(screen.getByLabelText("Domain verification token"), "abc123");
+  it("says plainly when the file is not found yet", async () => {
+    const user = userEvent.setup();
+    stubApi({ checkVerified: false });
+    renderForm();
+    await reachLiveSite(user);
+
+    await fill(user, screen.getByLabelText("Live site URL"), LIVE_URL);
+    await user.tab();
+    await user.click(await screen.findByRole("button", { name: "Check now" }));
+
+    expect(await screen.findByText("Not verified yet.")).toBeVisible();
+    expect(screen.getByText(/does not redirect/)).toBeVisible();
+  });
+
+  it("shows the error when no token can be issued, and tries again", async () => {
+    const user = userEvent.setup();
+    let fail = true;
+    const fetchMock = stubFetch(async () =>
+      fail
+        ? json(
+            { error: { code: "bad_request", message: "Enter a valid http(s) live URL." } },
+            400,
+          )
+        : json(TICKET),
+    );
+    renderForm();
+    await reachLiveSite(user);
+
+    await fill(user, screen.getByLabelText("Live site URL"), LIVE_URL);
+    await user.tab();
 
     expect(
-      screen.getByText('<meta name="launchaudit-verification" content="abc123">'),
+      await screen.findByText(
+        "We could not get a verification token: Enter a valid http(s) live URL.",
+      ),
     ).toBeVisible();
+    fail = false;
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(TOKEN)).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("submits an unverified live site without a domain token", async () => {
+    const user = userEvent.setup();
+    const fetchMock = stubApi();
+    renderForm();
+    await reachLiveSite(user);
+
+    await fill(user, screen.getByLabelText("Live site URL"), LIVE_URL);
+    await user.tab();
+    expect(await screen.findByText(TOKEN)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await user.click(screen.getByRole("button", { name: "Skip this step" }));
+    await waitFor(() => expect(stepHeading(/Review and run/)).toBeVisible());
     expect(
-      screen.getByText("https://app.example.com/.well-known/launchaudit-verification.txt"),
+      screen.getByText("Not verified yet. Live checks run only if the file is in place."),
     ).toBeVisible();
-    expect(screen.getByRole("button", { name: /Copy tag/ })).toBeEnabled();
+    expect(screen.getByText(/the verdict cannot be Launch/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Run audit" }));
+
+    await waitFor(() => expect(push).toHaveBeenCalledWith(`/audits/${RUN_ID}`));
+    const runCall = fetchMock.mock.calls.find(
+      ([req]) => new URL(req.url).pathname === "/api/runs",
+    );
+    const body = await runCall![0].text();
+    expect(body).toContain('name="live_url"');
+    expect(body).toContain(LIVE_URL);
+    expect(body).not.toContain("domain_token");
+    expect(body).not.toContain(TOKEN);
   });
 
   it("summarises the run on Review", async () => {

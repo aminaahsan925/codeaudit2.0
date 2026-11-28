@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   EMPTY_AUDIT_FORM,
   isGitHubRepoUrl,
+  usableLiveUrl,
   validateAuditForm,
+  verificationHost,
   type AuditFormValues,
 } from "@/lib/audit-form";
 
@@ -124,5 +126,41 @@ describe("validateAuditForm", () => {
       }),
     );
     expect(errors.journeyEmail).toBe("Enter a valid email address.");
+  });
+});
+
+describe("verificationHost", () => {
+  it.each([
+    ["https://app.example.com", "app.example.com"],
+    ["https://App.Example.com/dashboard?x=1", "app.example.com"],
+    ["http://app.example.com:8080/", "app.example.com"],
+    ["https://app.example.com./", "app.example.com"],
+  ])("returns the host of %s", (url, host) => {
+    expect(verificationHost(url)).toBe(host);
+  });
+
+  it.each(["", "not a url", "ftp://app.example.com", "app.example.com"])(
+    "returns null for %s",
+    (url) => {
+      expect(verificationHost(url)).toBeNull();
+    },
+  );
+});
+
+describe("usableLiveUrl", () => {
+  it("returns the trimmed URL when the form would accept it", () => {
+    expect(usableLiveUrl("  https://app.example.com/  ")).toBe("https://app.example.com/");
+  });
+
+  it("returns null for values the form rejects", () => {
+    expect(usableLiveUrl("")).toBeNull();
+    expect(usableLiveUrl("javascript:alert(1)")).toBeNull();
+    expect(usableLiveUrl(`https://app.example.com/${"a".repeat(2100)}`)).toBeNull();
+  });
+});
+
+describe("domain token", () => {
+  it("is not part of the form: the server issues it", () => {
+    expect(Object.keys(EMPTY_AUDIT_FORM)).not.toContain("domainToken");
   });
 });

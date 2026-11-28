@@ -15,9 +15,10 @@ const inputClasses =
   "h-10 w-full rounded-[10px] border border-input bg-card px-3 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30";
 
 /**
- * Re-runs the audit after fixes. Journey credentials and the domain token
- * are never stored by the API, so the button offers fields for fresh ones;
- * without them the rerun still re-scans the code and the live URL.
+ * Re-runs the audit after fixes. Journey credentials are never stored by
+ * the API, so the button offers fields for fresh ones; without them the
+ * rerun still re-scans the code and the live URL. Domain verification needs
+ * no input: the backend checks the verification file again on every run.
  * `children` (other report actions) sit at the end of the button row.
  */
 export function RerunButton({
@@ -37,7 +38,6 @@ export function RerunButton({
   const [showForm, setShowForm] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [domainToken, setDomainToken] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -51,25 +51,17 @@ export function RerunButton({
       return;
     }
     setFormError(null);
-    const payload: RerunRequest = {
-      journey_email: hasEmail ? trimmedEmail : null,
-      journey_password: hasPassword ? password : null,
-      domain_token: domainToken.trim() ? domainToken.trim() : null,
-    };
-    const hasPayload =
-      payload.journey_email !== null ||
-      payload.journey_password !== null ||
-      payload.domain_token !== null;
+    // The only fresh input a rerun takes is a journey login.
+    const payload: RerunRequest | undefined = hasEmail
+      ? { journey_email: trimmedEmail, journey_password: password }
+      : undefined;
     // Await the mutation: per-call onSuccess is dropped when the observer
     // loses its listeners (e.g. a remount mid-request), which would
     // silently swallow the navigation.
     setApiError(null);
     setStarting(true);
     try {
-      const newRun = await rerun.mutateAsync({
-        runId,
-        payload: hasPayload ? payload : undefined,
-      });
+      const newRun = await rerun.mutateAsync({ runId, payload });
       router.push(`/audits/${newRun.id}`);
     } catch (error) {
       setApiError(
@@ -144,23 +136,9 @@ export function RerunButton({
               />
             </div>
           </div>
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center gap-0.5">
-              <label htmlFor="rerun-domain-token" className="text-sm font-medium">
-                Domain verification token{" "}
-                <span className="font-normal text-muted-foreground">(optional)</span>
-              </label>
-              <InfoTip term={TERMS.domainToken.term}>{TERMS.domainToken.plain}</InfoTip>
-            </div>
-            <input
-              id="rerun-domain-token"
-              type="text"
-              autoComplete="off"
-              value={domainToken}
-              onChange={(event) => setDomainToken(event.target.value)}
-              className={inputClasses}
-            />
-          </div>
+          <p className="text-[0.8125rem] leading-5 text-muted-foreground">
+            The live site is checked again only if its verification file is still in place.
+          </p>
         </div>
       ) : null}
 

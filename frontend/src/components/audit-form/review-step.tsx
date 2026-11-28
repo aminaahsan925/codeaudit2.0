@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
-import type { AuditFormValues } from "@/lib/audit-form";
+import { useDomainVerification } from "@/hooks/use-domain-verification";
+import { usableLiveUrl, type AuditFormValues } from "@/lib/audit-form";
 
 import { formatFileSize } from "./field";
 
@@ -54,25 +55,26 @@ export function ReviewStep({
 }) {
   const repoUrl = values.repoUrl.trim();
   const liveUrl = values.liveUrl.trim();
-  const token = values.domainToken.trim();
   const email = values.journeyEmail.trim();
-  const liveChecks = liveUrl !== "" && token !== "";
-  const testLogin = liveChecks && email !== "";
+  const ticket = useDomainVerification(usableLiveUrl(liveUrl));
+  const verified = ticket.data?.verified === true;
 
   const plan: string[] = [
     "We read your code and look for security problems. Nothing in it is installed or run.",
   ];
-  if (liveChecks) {
+  if (liveUrl !== "") {
     plan.push(
-      `We check that the token is on ${liveUrl}, then look at what any visitor to the site can see.`,
+      verified
+        ? `We check the verification file on ${liveUrl} again, then look at what any visitor to the site can see.`
+        : `We look for the verification file on ${liveUrl}. If it is not there, we skip the live site and the verdict cannot be Launch.`,
     );
-  } else if (liveUrl !== "") {
-    plan.push("We skip the live site checks, because there is no token to prove the site is yours.");
   }
-  if (testLogin) {
-    plan.push(`We sign up and log in as ${email}, then forget the password.`);
-  } else if (email !== "") {
-    plan.push("We skip the test login, because it needs a live site you have proved is yours.");
+  if (email !== "") {
+    plan.push(
+      liveUrl === ""
+        ? "We skip the test login, because it needs a live site you have proved is yours."
+        : `If the live site is verified, we sign up and log in as ${email}, then forget the password.`,
+    );
   }
   plan.push("You get a report with a launch verdict and a list of what to fix first.");
 
@@ -97,7 +99,13 @@ export function ReviewStep({
             <span className="flex flex-col gap-0.5">
               <span className="font-mono text-[0.8125rem]">{liveUrl}</span>
               <span className="text-muted-foreground">
-                {token ? "Token added" : "No token, so live checks are skipped"}
+                {ticket.isPending && ticket.fetchStatus === "fetching"
+                  ? "Checking verification…"
+                  : ticket.isError
+                    ? "Verification status unknown. We check the file when the audit starts."
+                    : verified
+                      ? "Verified"
+                      : "Not verified yet. Live checks run only if the file is in place."}
               </span>
             </span>
           ) : (

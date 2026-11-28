@@ -34,7 +34,7 @@ export const STEPS: readonly StepDef[] = [
     title: "Your live site",
     help: "Add the address where your app runs. We only test a site after you prove it is yours.",
     optional: true,
-    fields: ["liveUrl", "domainToken"],
+    fields: ["liveUrl"],
   },
   {
     id: "login",

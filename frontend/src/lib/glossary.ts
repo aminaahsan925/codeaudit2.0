@@ -91,7 +91,7 @@ export const TERMS = {
   },
   domainToken: {
     term: "Domain verification",
-    plain: "Proof that the site is yours, so we only test sites their owners asked us to test.",
+    plain: "Proof that the site is yours: a small file on your site that holds a token we give you. We only test sites that have it.",
   },
   journey: {
     term: "Test login journey",

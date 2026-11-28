@@ -28,13 +28,15 @@ export function CoverageNotice({
   className,
 }: {
   liveSkippedReason: LiveSkippedReason | null;
-  notes: string[];
+  notes: string[] | undefined;
   readOnly?: boolean;
   className?: string;
 }) {
+  // `notes` can be missing in reports from an older backend.
+  const allNotes = notes ?? [];
   const otherNotes = liveSkippedReason
-    ? notes.filter((note) => !note.trim().toLowerCase().startsWith(LIVE_NOTE_PREFIX))
-    : notes;
+    ? allNotes.filter((note) => !note.trim().toLowerCase().startsWith(LIVE_NOTE_PREFIX))
+    : allNotes;
   if (!liveSkippedReason && otherNotes.length === 0) return null;
 
   const warn = liveSkippedReason !== null && liveSkippedReason !== "no_live_url";
