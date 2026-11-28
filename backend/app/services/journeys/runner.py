@@ -1,9 +1,22 @@
 """Journey runner: drive a real browser through a shop's core flow.
 
+This is a SHOP journey, not a generic one (JOURNEY_DESCRIPTION: "shop
+journey: sign up, log in, add to cart, checkout"). It drives fixed paths:
+/signup, /login, / (products with an "Add to cart" button), /cart,
+/checkout and /checkout/pay. It only runs when the submitter gives test
+credentials for their shop.
+
 Steps, in order: "Sign up", "Log in", "Add to cart", "Check out". A
 screenshot is taken at every step that runs. The first failed step produces
 exactly one High journey Finding; later steps are marked skipped and produce
 no findings. A passed journey produces no findings.
+
+An app with no /signup page (HTTP 404 or 410) is not a shop this journey can
+drive: every step is marked skipped with NO_SIGNUP_NOTE, the result carries
+it as `skipped_reason`, and no finding is produced.
+
+Screenshots are written through app.services.storage into the run's
+artifact dir (created on demand), under fixed step-NN-*.png names only.
 
 The browser is launched with the proxy disabled so localhost targets work
 on machines with a proxy configured. Credentials are never logged.
@@ -49,8 +62,11 @@ from app.services.live.ssrf_client import (
     assert_url_allowed,
     loopback_allowed,
 )
+from app.services.storage import screenshot_file
 
 from .models import (
+    JOURNEY_DESCRIPTION,
+    JOURNEY_NAME,
     JourneyCredentials,
     JourneyResult,
     JourneyStep,
@@ -70,6 +86,25 @@ TOTAL_TIMEOUT_MS = 120_000
 RULE_ID = "JOURNEY_STEP_FAILED"
 SKIPPED_DETAIL = "Skipped because an earlier step failed."
 
+# The shop paths the journey drives (see the module docstring).
+SIGNUP_PATH = "/signup"
+LOGIN_PATH = "/login"
+HOME_PATH = "/"
+CART_PATH = "/cart"
+CHECKOUT_PATH = "/checkout"
+PAY_PATH = "/checkout/pay"
+_MISSING_PAGE_STATUSES = frozenset({404, 410})
+
+NO_SIGNUP_NOTE = (
+    f"Skipped: this app has no {SIGNUP_PATH} page. The {JOURNEY_DESCRIPTION} only "
+    "runs on shops with sign up, log in, cart and checkout pages."
+)
+NOT_A_SHOP_SKIPPED_DETAIL = f"Skipped: the {JOURNEY_NAME.lower()} needs a {SIGNUP_PATH} page."
+SIGNUP_FORM_HINT = (
+    f"The {JOURNEY_NAME.lower()} expects a sign up form at {SIGNUP_PATH}. "
+    "If this app is not a shop, run the audit without journey credentials."
+)
+
 
 class JourneyTargetBlockedError(ValueError):
     """Raised when a journey target is not allowed (loopback/private)."""
@@ -77,6 +112,10 @@ class JourneyTargetBlockedError(ValueError):
 
 class StepFailedError(Exception):
     """Raised when a journey step cannot complete."""
+
+
+class JourneyNotApplicableError(Exception):
+    """Raised when the app is not a shop the journey can drive (no /signup)."""
 
 
 def _check_target_allowed(base_url: str, settings: Settings) -> None:
@@ -236,27 +275,32 @@ def _first_line(text: str, limit: int = 200) -> str:
 
 
 def _step_signup(page: Page, base_url: str, email: str, password: str, timeout_ms: int) -> None:
-    page.goto(f"{base_url}/signup", timeout=timeout_ms)
+    response = page.goto(f"{base_url}{SIGNUP_PATH}", timeout=timeout_ms)
+    if response is not None and response.status in _MISSING_PAGE_STATUSES:
+        raise JourneyNotApplicableError(NO_SIGNUP_NOTE)
     _wait_loaded(page, timeout_ms)
-    _fill_field(page, SIGNUP_NAME, label="Name", placeholder="Name", name="name", field="name")
-    _fill_field(
-        page,
-        email,
-        label="Email",
-        placeholder="Email",
-        name="email",
-        input_type="email",
-        field="email",
-    )
-    _fill_field(
-        page,
-        password,
-        label="Password",
-        placeholder="Password",
-        name="password",
-        input_type="password",
-        field="password",
-    )
+    try:
+        _fill_field(page, SIGNUP_NAME, label="Name", placeholder="Name", name="name", field="name")
+        _fill_field(
+            page,
+            email,
+            label="Email",
+            placeholder="Email",
+            name="email",
+            input_type="email",
+            field="email",
+        )
+        _fill_field(
+            page,
+            password,
+            label="Password",
+            placeholder="Password",
+            name="password",
+            input_type="password",
+            field="password",
+        )
+    except StepFailedError as exc:
+        raise StepFailedError(f"{exc} {SIGNUP_FORM_HINT}") from exc
     _click_submit(page, ["Sign up", "Create account", "Register"], "sign up")
     _wait_loaded(page, timeout_ms)
     text = _page_text(page).lower()
@@ -264,7 +308,7 @@ def _step_signup(page: Page, base_url: str, email: str, password: str, timeout_m
         # The account already exists from an earlier run, so the sign up
         # goal (an account for these credentials) is already met.
         return
-    if "/login" in page.url:
+    if LOGIN_PATH in page.url:
         return
     if "success" in text or "created" in text or "welcome" in text:
         return
@@ -278,7 +322,7 @@ def _step_signup(page: Page, base_url: str, email: str, password: str, timeout_m
 
 
 def _step_login(page: Page, base_url: str, email: str, password: str, timeout_ms: int) -> None:
-    page.goto(f"{base_url}/login", timeout=timeout_ms)
+    page.goto(f"{base_url}{LOGIN_PATH}", timeout=timeout_ms)
     _wait_loaded(page, timeout_ms)
     _fill_field(
         page,
@@ -301,7 +345,7 @@ def _step_login(page: Page, base_url: str, email: str, password: str, timeout_ms
     _click_submit(page, ["Log in", "Login", "Sign in"], "log in")
     _wait_loaded(page, timeout_ms)
     text = _page_text(page).lower()
-    if "/login" in page.url:
+    if LOGIN_PATH in page.url:
         if "incorrect" in text or "invalid" in text or "not found" in text:
             raise StepFailedError("Log in failed: the site rejected the credentials.")
         raise StepFailedError("Log in did not leave the login page.")
@@ -317,7 +361,7 @@ def _step_login(page: Page, base_url: str, email: str, password: str, timeout_ms
 
 
 def _step_add_to_cart(page: Page, base_url: str, timeout_ms: int) -> None:
-    page.goto(f"{base_url}/", timeout=timeout_ms)
+    page.goto(f"{base_url}{HOME_PATH}", timeout=timeout_ms)
     _wait_loaded(page, timeout_ms)
     buttons = page.get_by_role("button", name="Add to cart", exact=False)
     if buttons.count() == 0:
@@ -329,7 +373,7 @@ def _step_add_to_cart(page: Page, base_url: str, timeout_ms: int) -> None:
     buttons.first.click(timeout=timeout_ms)
     _wait_loaded(page, timeout_ms)
     # Confirm the cart really holds something.
-    page.goto(f"{base_url}/cart", timeout=timeout_ms)
+    page.goto(f"{base_url}{CART_PATH}", timeout=timeout_ms)
     _wait_loaded(page, timeout_ms)
     text = _page_text(page).lower()
     if "empty" in text and "checkout" not in text:
@@ -337,13 +381,13 @@ def _step_add_to_cart(page: Page, base_url: str, timeout_ms: int) -> None:
 
 
 def _step_checkout(page: Page, base_url: str, timeout_ms: int) -> None:
-    page.goto(f"{base_url}/cart", timeout=timeout_ms)
+    page.goto(f"{base_url}{CART_PATH}", timeout=timeout_ms)
     _wait_loaded(page, timeout_ms)
     if "checkout" not in _page_text(page).lower():
         raise StepFailedError("The cart page has no checkout option.")
     _click_button(page, ["Checkout", "Check out", "Proceed to checkout"], "checkout")
     _wait_loaded(page, timeout_ms)
-    if "/checkout" not in page.url:
+    if CHECKOUT_PATH not in page.url:
         raise StepFailedError(f"Checkout did not open (ended on {page.url}).")
     if "pay" not in _page_text(page).lower():
         raise StepFailedError("The checkout page has no Pay button.")
@@ -352,7 +396,7 @@ def _step_checkout(page: Page, base_url: str, timeout_ms: int) -> None:
     pay_status: list[int] = []
 
     def _on_response(response) -> None:
-        if "/checkout/pay" in response.url:
+        if PAY_PATH in response.url:
             pay_status.append(response.status)
 
     page.on("response", _on_response)
@@ -453,15 +497,21 @@ def _finding_for_failure(step_name: str, screenshot: str | None, error: str) -> 
             # Relative artifact name; the run orchestrator prefixes it with
             # the run's artifact URL (/api/runs/{run_id}/artifacts/{name}).
             screenshot_url=screenshot,
-            notes=f"Step: {step_name}. {error}",
+            notes=f"{JOURNEY_NAME} ({JOURNEY_DESCRIPTION}). Step: {step_name}. {error}",
         ),
         fix_guidance=_FIX_GUIDANCE[step_name],
     )
 
 
-def _screenshot(page: Page, path: Path) -> str | None:
-    """Screenshot the current page; None if the browser cannot capture one."""
+def _screenshot(page: Page, run_dir: Path, name: str) -> str | None:
+    """Screenshot the current page into the run's artifact dir.
+
+    The dir is created on demand by the storage helper, which also refuses
+    any name that is not a step screenshot name. Returns the file name, or
+    None if the browser cannot capture one.
+    """
     try:
+        path = screenshot_file(run_dir, name)
         page.screenshot(path=str(path))
     except Exception:  # a failed capture must not fail the run
         return None
@@ -474,22 +524,25 @@ def run_journey(
     artifact_dir: str | Path,
     settings: Settings,
 ) -> JourneyResult:
-    """Run the sign up, log in, add to cart, check out flow in Chromium.
+    """Run the shop journey (sign up, log in, add to cart, checkout) in Chromium.
 
-    Screenshots land in artifact_dir as step-01-signup.png ..
-    step-04-checkout.png. Each step gets at most 15s and the whole run at
-    most 120s. On a failed step the journey stops, later steps are marked
-    skipped, and exactly one High Finding is produced for the failed step.
+    `artifact_dir` is the run's artifact dir (storage.run_artifact_dir); it
+    is created on demand when the first screenshot is taken. Screenshots
+    land there as step-01-signup.png .. step-04-checkout.png. Each step gets
+    at most 15s and the whole run at most 120s. On a failed step the journey
+    stops, later steps are marked skipped, and exactly one High Finding is
+    produced for the failed step. An app with no /signup page skips every
+    step with NO_SIGNUP_NOTE and produces no finding.
     """
     _check_target_allowed(base_url, settings)
     out_path = Path(artifact_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
     base_url = base_url.rstrip("/")
     email = credentials.email
     password = credentials.password.get_secret_value()
 
     steps: list[JourneyStep] = []
     findings: list[Finding] = []
+    skipped_reason: str | None = None
     started = time.monotonic()
 
     step_fns = [
@@ -509,7 +562,7 @@ def run_journey(
                 remaining_ms = TOTAL_TIMEOUT_MS - (time.monotonic() - started) * 1000
                 if remaining_ms <= 0:
                     error = "Journey exceeded the 120s total timeout before this step ran."
-                    screenshot = _screenshot(page, out_path / filename)
+                    screenshot = _screenshot(page, out_path, filename)
                     steps.append(
                         JourneyStep(
                             name=name,
@@ -526,6 +579,10 @@ def run_journey(
                         fn(page, step_timeout_ms)
                         status = JourneyStepStatus.PASSED
                         error = None
+                    except JourneyNotApplicableError as exc:
+                        status = JourneyStepStatus.SKIPPED
+                        error = str(exc)
+                        skipped_reason = error
                     except StepFailedError as exc:
                         status = JourneyStepStatus.FAILED
                         error = str(exc)
@@ -537,7 +594,7 @@ def run_journey(
                     except Exception as exc:  # record, do not crash
                         status = JourneyStepStatus.FAILED
                         error = f"{name} failed: {_first_line(str(exc), limit=300)}"
-                    screenshot = _screenshot(page, out_path / filename)
+                    screenshot = _screenshot(page, out_path, filename)
                     steps.append(
                         JourneyStep(
                             name=name,
@@ -548,17 +605,20 @@ def run_journey(
                     )
                     if status == JourneyStepStatus.FAILED and error is not None:
                         findings.append(_finding_for_failure(name, screenshot, error))
-                if steps[-1].status == JourneyStepStatus.FAILED:
+                if steps[-1].status != JourneyStepStatus.PASSED:
+                    later_detail = (
+                        NOT_A_SHOP_SKIPPED_DETAIL if skipped_reason is not None else SKIPPED_DETAIL
+                    )
                     for later_name in STEP_NAMES[index + 1 :]:
                         steps.append(
                             JourneyStep(
                                 name=later_name,
                                 status=JourneyStepStatus.SKIPPED,
-                                error=SKIPPED_DETAIL,
+                                error=later_detail,
                             )
                         )
                     break
         finally:
             browser.close()
 
-    return JourneyResult(steps=steps, findings=findings)
+    return JourneyResult(steps=steps, findings=findings, skipped_reason=skipped_reason)
