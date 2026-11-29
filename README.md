@@ -109,7 +109,7 @@ docker compose up --build
 ## Deploy
 
 Backend on Azure Container Apps, frontend on Vercel:
-[docs/deployment-azure.md](docs/deployment-azure.md). Production needs
+[docs/deployment-azure.md](docs/deployment-azure.md) (frontend: [docs/deploy-vercel.md](docs/deploy-vercel.md)). Production needs
 `ENVIRONMENT=production`, a `postgresql+psycopg://` `DATABASE_URL`,
 `SESSION_SECRET`, `FRONTEND_URL` and `CORS_ORIGINS` (https, including
 `FRONTEND_URL`), persistent storage at `ARTIFACTS_DIR`, and `BACKEND_URL`

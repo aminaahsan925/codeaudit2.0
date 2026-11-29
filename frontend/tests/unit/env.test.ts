@@ -59,11 +59,15 @@ describe("serverEnv (BACKEND_URL)", () => {
     expect(serverEnv().BACKEND_URL).toBe("http://localhost:8000");
   });
 
-  it("is required in production", async () => {
+  it("falls back to the default API in production and warns, naming the var", async () => {
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("BACKEND_URL", "  ");
-    const { serverEnv } = await loadEnv();
-    expect(() => serverEnv()).toThrow(/BACKEND_URL is required in production/);
+    vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { serverEnv, DEFAULT_PRODUCTION_BACKEND_URL } = await loadEnv();
+    expect(serverEnv()).toEqual({ BACKEND_URL: DEFAULT_PRODUCTION_BACKEND_URL });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("BACKEND_URL is not set"));
+    warn.mockRestore();
   });
 
   it.each([

@@ -15,6 +15,14 @@ import { z } from "zod";
 
 const DEV_BACKEND_URL = "http://localhost:8000";
 
+/**
+ * Used when a production build has no BACKEND_URL, so a deploy with a
+ * missing variable still builds and proxies to the deployed LaunchAudit API
+ * (see docs/deploy-vercel.md). A warning naming BACKEND_URL is printed.
+ */
+export const DEFAULT_PRODUCTION_BACKEND_URL =
+  "https://launchaudit-api.whitetree-e69eecc8.centralindia.azurecontainerapps.io";
+
 const nodeEnvSchema = z
   .enum(["development", "test", "production"])
   .default("development");
@@ -87,15 +95,17 @@ export function parseServerEnv(raw: Record<string, string | undefined>): ServerE
   // BACKEND_URL is set; the value is only used server-side for the rewrite.
   const rawBackendUrl =
     blankToUndefined(raw.BACKEND_URL) ?? blankToUndefined(raw.NEXT_PUBLIC_API_BASE_URL);
+  let fallback = DEV_BACKEND_URL;
   if (rawBackendUrl === undefined && nodeEnv === "production") {
-    throw new EnvError(
-      "Invalid environment: BACKEND_URL is required in production " +
-        "(the origin of the LaunchAudit API that /api/* is proxied to, " +
-        "e.g. https://api.example.com).",
+    fallback = DEFAULT_PRODUCTION_BACKEND_URL;
+    console.warn(
+      "Warning: BACKEND_URL is not set. The /api/* proxy will use the default " +
+        `LaunchAudit API at ${DEFAULT_PRODUCTION_BACKEND_URL}. Set BACKEND_URL ` +
+        "to the API origin to silence this (see docs/deploy-vercel.md).",
     );
   }
 
-  const backendUrl = backendUrlSchema.safeParse(rawBackendUrl ?? DEV_BACKEND_URL);
+  const backendUrl = backendUrlSchema.safeParse(rawBackendUrl ?? fallback);
   if (!backendUrl.success) {
     const reason = backendUrl.error.issues[0]?.message ?? "is invalid";
     throw new EnvError(`Invalid environment: BACKEND_URL ${reason}.`);
