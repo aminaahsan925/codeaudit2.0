@@ -2,8 +2,10 @@ import type { NextConfig } from "next";
 
 import { isDevelopment, isProduction, serverEnv } from "./src/lib/env";
 
-// Validated here, at build and server start: BACKEND_URL is required in
-// production and defaults to http://localhost:8000 in development and test.
+// Validated here, at build and server start. An invalid BACKEND_URL fails
+// the build with a message naming it. A missing one falls back to the
+// deployed LaunchAudit API in production (with a warning) and to
+// http://localhost:8000 in development and test. See docs/deploy-vercel.md.
 const { BACKEND_URL } = serverEnv();
 
 /*
