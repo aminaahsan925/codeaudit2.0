@@ -49,6 +49,19 @@ Not read by the frontend (backend settings, set in Azure, not Vercel):
 | `BACKEND_URL` | yes | yes | Read by `next.config.ts` (`src/lib/env.ts` `serverEnv()`); the rewrite destination is fixed at build time, so redeploy after changing it. |
 | `NEXT_PUBLIC_API_BASE_URL` | yes | no | Legacy fallback for `BACKEND_URL` only. |
 
+## Why Git deploys fail today (29 Nov 2026)
+
+Every deploy Vercel started from a GitHub push has failed since at least
+26 Nov 2026, including the owner's own commits. Each one fails about 4
+seconds after it starts, before any install or build step could run. The same
+commits build cleanly with `NODE_ENV=production pnpm build` in `frontend/`,
+with or without env vars. So the cause is a project setting, not the code.
+The likeliest cause: **Root Directory is not `frontend`**. The live site was
+probably deployed with the Vercel CLI from inside `frontend/`, which works
+without it. Also check that the Production Branch is `main` (it was
+`feat/ui-revamp`, now deleted). The deployment's Build Logs tab, which
+only the owner can open, shows the exact message.
+
 ## After changing settings
 
 1. Deployments > the latest `main` deployment > Redeploy (untick "use
